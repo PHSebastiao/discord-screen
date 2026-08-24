@@ -206,8 +206,12 @@ Você precisa de uma hospedagem que rode Node.js. Lá dentro:
    - `PUBLIC_ORIGIN` para o endereço do seu site (ex: `https://tela.seusite.com`)
 4. Rode `npm start`.
 
-No site do Discord, troque o *Target* e o *Redirect* pelo endereço do seu site.
-Aí nenhum túnel é necessário.
+O caminho completo para um VPS com Docker — Oracle, firewall, certificado —
+está em [docs/vps.md](docs/vps.md). Para a migração guiada passo a passo:
+
+```
+bash scripts/vps-migrar.sh
+```
 
 ---
 
@@ -220,6 +224,7 @@ Aí nenhum túnel é necessário.
 | `npm run tunel:criar` | Uma vez só: cria um endereço fixo, que não muda mais. |
 | `npm run configurar` | Refaz as perguntas da configuração. |
 | `npm run smoke` | Confere se está tudo funcionando por dentro. |
+| `bash scripts/vps-migrar.sh` | Guia a migração (ou subida) num VPS, passo a passo. |
 
 Para quem mexe no código:
 

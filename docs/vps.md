@@ -13,8 +13,107 @@ erro nenhum no log. Não há conserto pelo código: o proxy do Discord repassa
 aquele header e substitui o nosso CSP pelo dele. Num VPS o problema não existe,
 porque a borda é sua.
 
-Assume Ubuntu 24.04. Em Debian é igual; em outras distribuições muda só o
-gerenciador de pacotes.
+## Com Docker (recomendado)
+
+A mesma coisa em dois containers — o servidor e o Caddy — que sobem com um
+comando. O Caddy é a borda: TLS do Let's Encrypt, WebSocket, e nenhum header
+que quebre o iframe do Discord.
+
+O roteiro abaixo é da Oracle Cloud. Em outro provedor muda só a criação da
+máquina e o firewall dela.
+Se preferir ser guiado em cada passo, rode da raiz do repositório:
+`bash scripts/vps-migrar.sh`.
+
+### 0. Criar a máquina (Oracle Cloud)
+
+O Always Free da Oracle dá Ampere A1 (ARM) — hoje 2 OCPU e 12 GB no total,
+desde junho de 2026 — com 10 TB/mês de saída, que é o que importa para um
+relay de vídeo. Uma A1.Flex de 1 OCPU e 6 GB resolve folgado.
+
+No console da Oracle: **Compute → Instances → Create instance**.
+
+- Imagem: **Ubuntu 24.04** (Canonical).
+- Shape: **Ampere A1.Flex**, 1 OCPU / 6 GB de RAM.
+- Chave SSH: cole a pública, ou deixe a Oracle gerar e baixe a privada.
+- Rede: a subnet precisa de uma **Security List** que permita **TCP 80 e 443**
+  de `0.0.0.0/0` (a padrão só abre o 22).
+- Crie e anote o **IP público**.
+
+### 1. Firewall da máquina
+
+A imagem Ubuntu da Oracle vem com firewall próprio fechado — só o SSH passa.
+Abra 80 e 443:
+
+```bash
+for p in 80 443; do
+  sudo iptables -C INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || \
+    sudo iptables -I INPUT -p tcp --dport "$p" -j ACCEPT
+done
+sudo netfilter-persistent save
+```
+
+Se o `netfilter-persistent` não existir, persiste com
+`sudo sh -c 'iptables-save > /etc/iptables/rules.v4'`.
+
+### 2. Docker
+
+```bash
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker "$USER"
+```
+
+Saia e entre de novo para o grupo `docker` valer, ou use `sudo` nos comandos
+seguintes.
+
+### 3. Código e configuração
+
+```bash
+git clone https://github.com/PHSebastiao/discord-screen.git
+cd discord-screen
+```
+
+Crie o `.env` com as mesmas variáveis de produção de antes (Railway):
+
+```
+PORT=3001
+PUBLIC_ORIGIN=https://tela.brejelinha.net
+NODE_ENV=production
+SESSION_SECRET=<o mesmo de antes — trocar desconecta todo mundo>
+DISCORD_CLIENT_ID=...
+DISCORD_CLIENT_SECRET=...
+DISCORD_BOT_TOKEN=...
+DISCORD_ADMIN_ID=...
+```
+
+`PORT=3001` e não 80/443: quem atende na borda é o Caddy. O `SESSION_SECRET`
+mantido de propósito — com outro, os crachás de sala e o login do painel
+deixam de valer.
+
+```bash
+sudo chmod 600 .env
+```
+
+### 4. Subir
+
+```bash
+docker compose -f infra/docker-compose.yml up -d --build
+docker compose -f infra/docker-compose.yml ps   # dois "running", app "healthy"
+```
+
+O Caddy pede o certificado do Let's Encrypt sozinho. Para isso as portas 80 e
+443 precisam estar abertas na Security List **e** no firewall da máquina, e o
+DNS já apontando — se o certificado falhar, quase sempre é uma dessas três.
+
+### 5. Domínio e Discord
+
+O registro A e as configurações no portal do Discord são os mesmos do caminho
+sem Docker, logo abaixo. Se o domínio é o mesmo de antes (tela.brejelinha.net),
+**nada muda no portal** — só o DNS passa a apontar para o VPS.
+
+## Caminho sem Docker (systemd)
+
+O mesmo servidor gerido pelo systemd, com o Caddy instalado no host. É o guia
+original, um pouco mais longo: cada peça instalada e atualizada à mão.
 
 ## 1. Domínio
 
@@ -137,6 +236,13 @@ sudo -u sala npm ci
 sudo -u sala npm run build
 sudo systemctl restart sala-de-tela
 ```
+Com Docker:
+
+```bash
+cd ~/discord-screen
+git pull
+docker compose -f infra/docker-compose.yml up -d --build
+```
 
 ## Quando algo der errado
 
@@ -144,6 +250,14 @@ sudo systemctl restart sala-de-tela
 journalctl -u sala-de-tela -f      # o servidor
 journalctl -u caddy -f             # certificado e proxy
 curl -sI https://seu-dominio | grep -i x-frame   # não deve devolver nada
+```
+Com Docker, os logs são do compose:
+
+```bash
+cd ~/discord-screen
+docker compose -f infra/docker-compose.yml logs -f app     # o servidor
+docker compose -f infra/docker-compose.yml logs -f caddy   # certificado e proxy
+curl -sI https://seu-dominio | grep -i x-frame             # não deve devolver nada
 ```
 
 Aquele `curl` é o teste que faltou fazer cedo demais neste projeto: se aparecer

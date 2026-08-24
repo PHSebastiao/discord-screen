@@ -1,0 +1,44 @@
+# Sala de Tela + Caddy num VPS com Docker.
+#
+# Sobe da raiz do repositório, com o .env de produção ao lado:
+#   docker compose -f infra/docker-compose.yml up -d --build
+#
+# O app não publica porta nenhuma: só o Caddy fala com ele, pela rede interna
+# do compose. De fora, entra-se pelo Caddy — 80 (redireciona para https) e 443
+# (certificado do Let's Encrypt, pedido e renovado sozinho). A 3001 não existe
+# para o resto do mundo, de propósito.
+
+services:
+  app:
+    image: sala-de-tela:latest
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    env_file: ../.env
+    restart: unless-stopped
+    # Healthcheck vem do Dockerfile (GET /api/health na porta do PORT).
+    # O Caddy abaixo só sobe quando o app responde.
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      # Mesmo domínio do PUBLIC_ORIGIN no .env, sem o https://. Se trocar o
+      # domínio, muda aqui e no PUBLIC_ORIGIN do .env.
+      DOMAIN: ${DOMAIN:-tela.brejelinha.net}
+      # Dentro da rede do compose, o servidor chama-se "app".
+      UPSTREAM: app:3001
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data # certificados e chaves do Let's Encrypt
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
