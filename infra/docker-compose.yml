@@ -32,8 +32,8 @@ services:
       # Dentro da rede do compose, o servidor chama-se "app".
       UPSTREAM: app:3001
     ports:
-      - "80:80"
-      - "443:443"
+      - '80:80'
+      - '443:443'
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data # certificados e chaves do Let's Encrypt

@@ -1357,6 +1357,37 @@ describe('trocarSom', () => {
   });
 });
 
+describe('usarSomDoPrograma', () => {
+  const faixaDeSom = () => new FaixaFalsa('audio', { sampleRate: 48_000, channelCount: 2 });
+  const comEntradas = (...labels) => {
+    navigator.mediaDevices.enumerateDevices = vi.fn(async () =>
+      labels.map((label) => ({ kind: 'audioinput', label, deviceId: `id-${label}` })),
+    );
+  };
+
+  it('captura a entrada virtual, e nenhuma outra', async () => {
+    const { b } = await noAr({ audio: true }, telaSimples());
+    comEntradas('Microfone', 'Sala-de-Tela');
+    const nova = new StreamFalsa(null, faixaDeSom());
+    prepararCaptura(nova);
+
+    expect(await b.usarSomDoPrograma()).toBe(nova.getAudioTracks()[0]);
+    expect(capturas.at(-1).audio.deviceId).toEqual({ exact: 'id-Sala-de-Tela' });
+    expect(b.temSom()).toBe(true);
+  });
+
+  it('sem a entrada virtual não transmite o microfone', async () => {
+    const { b } = await noAr({ audio: true }, telaSimples());
+    comEntradas('Microfone');
+    const microfone = new StreamFalsa(null, faixaDeSom());
+    prepararCaptura(microfone);
+
+    expect(await b.usarSomDoPrograma()).toBeNull();
+    expect(microfone.getAudioTracks()[0].parada).toBe(true);
+    expect(b.temSom()).toBe(false);
+  });
+});
+
 describe('changeScreen', () => {
   it('troca a tela sem derrubar a conexão nem o encoder', async () => {
     const { b, ws, encoder, stream } = await noAr();

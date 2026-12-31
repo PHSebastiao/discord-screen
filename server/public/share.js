@@ -19,7 +19,7 @@ import {
   fonteIndisponivel,
   opcoesTela,
   soTemSomDeAba,
-} from '/shared/broadcaster.js?v=9';
+} from '/shared/broadcaster.js?v=10';
 
 const $ = (id) => document.getElementById(id);
 
@@ -467,9 +467,10 @@ function criarPainel(fonte) {
       // a saída fica à mão desde o início, em vez de só depois de um aviso.
       if (!camera) {
         $('somAba').hidden = false;
+        $('somPrograma').hidden = !soTemSomDeAba();
         if (soTemSomDeAba() && !broadcaster.temSom()) {
           setStatus(
-            `Transmitindo sem som: no Linux o navegador só entrega o som de abas. Clique em "${$('somAba').textContent}" para escolher uma.`,
+            'Transmitindo sem som: no Linux o navegador não leva o som da janela. Escolha abaixo de onde ele vem.',
             'aviso',
           );
         }
@@ -529,6 +530,7 @@ function criarPainel(fonte) {
       pararPrevia();
     },
     trocarSom: () => broadcaster?.trocarSom(),
+    usarSomDoPrograma: () => broadcaster?.usarSomDoPrograma(),
   };
 }
 
@@ -571,9 +573,30 @@ $('somAba').addEventListener('click', async () => {
   }
 });
 
+// Som de jogo no Linux: a página não consegue criar a entrada de áudio sozinha,
+// então mostra o comando na primeira vez e a usa quando ela existir.
+$('somPrograma').addEventListener('click', async () => {
+  if (!paineis.tela?.ativo()) return;
+  try {
+    const faixa = await paineis.tela.usarSomDoPrograma();
+    $('somAjuda').hidden = Boolean(faixa);
+    if (faixa) paineis.tela.setStatus('Som do programa ligado.', 'ok');
+    else paineis.tela.setStatus('Falta um passo no terminal, descrito acima.', 'aviso');
+  } catch (err) {
+    paineis.tela.setStatus(
+      err.name === 'NotAllowedError'
+        ? 'O navegador bloqueou o acesso. Permita o microfone para este site e tente de novo: só o som do programa é transmitido, nunca a sua voz.'
+        : err.message,
+      'error',
+    );
+  }
+});
+$('somComando').textContent =
+  `curl -fsSL ${location.origin}/som-linux.sh -o som-linux.sh && bash som-linux.sh`;
+
 if (soTemSomDeAba()) {
   $('tela-nota').textContent =
-    'No Linux, só uma aba do navegador leva som: escolha uma aba e marque "Compartilhar o áudio". Janela e tela inteira vão sem som, mas dá para somar o de uma aba depois.';
+    'No Linux, janela e tela inteira começam sem som. Depois de transmitir, você liga o som de um jogo ou de uma aba.';
   $('somAba').textContent = 'Som de uma aba';
 }
 

@@ -151,17 +151,18 @@ Dá. Clique na engrenagem e escolha **"Som de uma aba ou janela"**. O vídeo con
 sendo a tela inteira, e o som passa a vir da aba que você escolher — que é a
 única fonte que não carrega o Discord junto.
 
-Serve para YouTube, Twitch, jogo de navegador. Para um jogo instalado, cujo som
-não está em aba nenhuma, não tem como — nem aqui nem em qualquer outro site.
+Serve para YouTube, Twitch, jogo de navegador. Para um jogo instalado, compartilhe
+a janela dele com o som ligado; no Linux, veja abaixo.
 
 Quem assiste passa o mouse no alto-falante da barra de baixo para ajustar o
 volume, ou clica nele para silenciar.
 
 > Som funciona no Chrome, Edge, Brave e Opera.
 
-**No Linux, só aba tem som.** O navegador entrega janela e tela inteira sem
-áudio nenhum. Para mostrar a tela toda com som, transmita e depois clique em
-**"Som de uma aba"**.
+**No Linux**, o navegador entrega janela e tela inteira sem áudio nenhum.
+Transmita e depois clique em **"Som de uma aba"** ou em **"Som de um jogo ou
+programa"**. O segundo mostra um comando para rodar no terminal: ele copia para
+a transmissão só o programa escolhido, sem o Discord. Precisa do PipeWire.
 
 ---
 
@@ -244,7 +245,7 @@ Para quem mexe no código:
 ## O que ainda não dá
 
 - **Compartilhar do celular.** Nenhum navegador de celular permite.
-- **Som de programa instalado** em tela cheia. Só som de aba (veja acima).
+- **Som de programa instalado** na captura da tela inteira (veja acima).
 - **Muita gente ao mesmo tempo.** Cada pessoa assistindo consome a qualidade
   escolhida, inteira. Em 2,5 Mb/s, cinco pessoas já são 12,5 Mb/s de subida; em
   8 Mb/s, são 40.

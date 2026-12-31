@@ -123,6 +123,9 @@ const TIPO_AUDIO = 3;
 // ruído perto dos megabits do vídeo — não vale economizar aqui.
 const AUDIO_BITRATE = 96_000;
 
+// Nome da entrada criada por server/public/som-linux.sh.
+const ENTRADA_LINUX = 'Sala-de-Tela';
+
 // Teto de resolução: acima disso banda e CPU disparam sem ganho de legibilidade.
 // A imagem é reduzida proporcionalmente, nunca cortada.
 const MAX_W = 1920;
@@ -575,6 +578,46 @@ export function createBroadcaster({
 
     somBloqueado = false;
     faixa.addEventListener('ended', () => onAviso?.('A fonte do som foi fechada.'));
+    await assumirSom(faixa);
+    return faixa;
+  }
+
+  /**
+   * Som de um programa do Linux, pela entrada virtual do som-linux.sh.
+   *
+   * Lá o navegador não captura som de janela, mas captura entrada de áudio. O
+   * dispositivo é escolhido pelo nome e pedido com `exact`: cair no microfone
+   * padrão poria a voz da pessoa no ar sem ela saber.
+   *
+   * Devolve null quando a entrada não existe — falta rodar o script.
+   */
+  async function usarSomDoPrograma() {
+    const md = navigator.mediaDevices;
+    const achar = async () =>
+      (await md.enumerateDevices()).find(
+        (d) => d.kind === 'audioinput' && d.label.includes(ENTRADA_LINUX),
+      );
+
+    let entrada = await achar();
+    if (!entrada) {
+      // Sem permissão os nomes vêm em branco. Este stream só serve para pedi-la.
+      const licenca = await md.getUserMedia({ audio: true });
+      licenca.getTracks().forEach((t) => t.stop());
+      entrada = await achar();
+    }
+    if (!entrada) return null;
+
+    const s = await md.getUserMedia({
+      audio: { ...restricoesDeSom(), deviceId: { exact: entrada.deviceId }, channelCount: 2 },
+    });
+    const faixa = s.getAudioTracks()[0];
+    if (!running) {
+      faixa.stop();
+      return null;
+    }
+
+    somBloqueado = false;
+    faixa.addEventListener('ended', () => onAviso?.('O som do programa foi encerrado.'));
     await assumirSom(faixa);
     return faixa;
   }
@@ -1301,6 +1344,7 @@ export function createBroadcaster({
     stop,
     changeScreen,
     trocarSom,
+    usarSomDoPrograma,
     setQuality,
     getSettings,
     temSom: () => Boolean(audioEncoder),

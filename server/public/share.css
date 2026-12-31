@@ -451,3 +451,17 @@ footer p {
     max-width: 980px;
   }
 }
+
+.som-ajuda {
+  margin-top: 12px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.som-ajuda code {
+  display: block;
+  padding: 10px;
+  border-radius: 6px;
+  background: rgb(0 0 0 / 35%);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
