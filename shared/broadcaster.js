@@ -618,6 +618,19 @@ export function createBroadcaster({
 
     somBloqueado = false;
     faixa.addEventListener('ended', () => onAviso?.('O som do programa foi encerrado.'));
+
+    // Entrada que some não encerra a faixa: o Linux a religa no microfone, em
+    // silêncio, e a voz da pessoa iria ao ar. Sumiu, corta. Em laço porque o
+    // Chromium de lá não dispara `devicechange` para entrada virtual.
+    const vigia = setInterval(async () => {
+      const sumiu = somAtual === faixa && !(await achar());
+      if (somAtual !== faixa) return clearInterval(vigia);
+      if (!sumiu) return;
+      clearInterval(vigia);
+      await assumirSom(null);
+      onAviso?.('A entrada do som do programa sumiu, então o som foi cortado. Ligue de novo.');
+    }, 500);
+
     await assumirSom(faixa);
     return faixa;
   }

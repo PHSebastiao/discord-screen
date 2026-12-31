@@ -1376,6 +1376,22 @@ describe('usarSomDoPrograma', () => {
     expect(b.temSom()).toBe(true);
   });
 
+  it('corta o som se a entrada sumir, em vez de seguir com o microfone', async () => {
+    const onAviso = vi.fn();
+    const { b } = await noAr({ audio: true, onAviso }, telaSimples());
+    comEntradas('Microfone', 'Sala-de-Tela');
+    prepararCaptura(new StreamFalsa(null, faixaDeSom()));
+    const faixa = await b.usarSomDoPrograma();
+
+    await new Promise((r) => setTimeout(r, 600));
+    expect(faixa.parada).toBe(false);
+
+    comEntradas('Microfone');
+    await vi.waitFor(() => expect(faixa.parada).toBe(true));
+    expect(b.temSom()).toBe(false);
+    expect(onAviso).toHaveBeenCalledWith(expect.stringMatching(/som foi cortado/));
+  });
+
   it('sem a entrada virtual não transmite o microfone', async () => {
     const { b } = await noAr({ audio: true }, telaSimples());
     comEntradas('Microfone');

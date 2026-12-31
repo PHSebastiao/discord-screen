@@ -19,7 +19,7 @@ import {
   fonteIndisponivel,
   opcoesTela,
   soTemSomDeAba,
-} from '/shared/broadcaster.js?v=10';
+} from '/shared/broadcaster.js?v=11';
 
 const $ = (id) => document.getElementById(id);
 
