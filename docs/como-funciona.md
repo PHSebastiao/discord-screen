@@ -123,9 +123,9 @@ buffer sem tocar nele, e quem assiste sabe para qual decodificador mandar. Até
 O relógio de envio alinha som e imagem e mede o atraso. O atraso é exato na mesma
 máquina; entre máquinas diferentes, aproximado.
 
-Controle vai em JSON: `start`, `config`, `audio-config`, `stop`, `rtc`
+Controle vai em JSON: `start`, `config`, `audio-config`, `stop`, `rtc`, `sfu-falhou`
 (transmissor → servidor); `state`, `stream-start`, `config`, `audio-config`,
-`stream-stop`, `need-keyframe`, `codecs`, `rtc-want`, `rtc`, `rtc-bye`, `chunks`,
+`stream-stop`, `need-keyframe`, `codecs`, `sfu`, `sfu-fim`, `rtc-want`, `rtc`, `rtc-bye`, `chunks`,
 `error` (servidor → clientes); `watch`, `unwatch`, `rtc`, `rtc-ativo`
 (espectador → servidor).
 
@@ -170,6 +170,32 @@ garante que ninguém fica sem imagem por causa de um roteador.
 mas não quem está atrás de CGNAT. Um TURN encaminha o vídeo de verdade — custa
 banda, e por isso é escolha de quem hospeda, não padrão.
 
+### Um direto só, e o servidor de mídia
+
+Conexão direta é um envio inteiro por pessoa: quatro assistindo a 4 Mbps são
+16 Mbps de subida e quatro codificações na placa de quem está jogando. Por isso
+**só uma pessoa** fica nela (`MAX_DIRETOS`); do segundo em diante, relay. A subida
+para em dois envios. Quando quem tem a vaga sai ou não consegue abrir, ela passa.
+
+Com o LiveKit configurado (`LIVEKIT_CHAVE` e `LIVEKIT_SEGREDO`) nem isso. Quem
+transmite publica uma vez, por WebRTC, e ele repassa a todos:
+
+1. No primeiro `watch`, o servidor manda `sfu` com uma permissão de publicar a quem
+   transmite, e uma de assistir a cada um que chega. A sala do LiveKit tem nome
+   aleatório e dura uma transmissão.
+2. A sinalização vai por `/sfu/rtc`, na nossa origem, e o servidor a repassa: é o
+   que o proxy do Discord permite, e deixa a API do LiveKit inalcançável. Só a mídia
+   vai direto, pelas portas 7881/tcp e 7882/udp.
+3. Daí em diante é igual à direta: relay até o primeiro quadro, depois `rtc-ativo`.
+
+Saem duas camadas, a escolhida e uma de metade da altura, com uns 20% a mais de
+subida: é a que quem tem internet fraca recebe, em vez de travar ou de baixar a
+qualidade de todos.
+
+Se ele não responde, cai, ou a banda desaba, quem transmite manda `sfu-falhou` e
+a sala volta sozinha à direta e ao relay (`sfu-fim`). No teste, derrubar o LiveKit
+no meio custou uns 6 segundos de imagem parada.
+
 ## Detalhes que não são acidentais
 
 - **`latencyMode: 'realtime'`** no codificador e **`optimizeForLatency: true`**
@@ -210,6 +236,7 @@ banda, e por isso é escolha de quem hospeda, não padrão.
 server/
   index.js        HTTP + WebSocket, login do Discord, emissão de tokens
   rooms.js        salas e repasse dos quadros
+  sfu.js          permissões e sinalização do servidor de mídia (LiveKit)
   tokens.js       tokens assinados (sem biblioteca externa)
   public/share.*  a aba de captura, que roda FORA do Discord
 client/
@@ -220,6 +247,7 @@ client/
 shared/
   broadcaster.js  captura + codificação, usada pela aba e pela atividade
   rtc.js          conexão direta por WebRTC, por cima do relay
+  sfu.js          publicar e assistir pelo servidor de mídia
 scripts/
   configurar.mjs  assistente de configuração
   tunel.mjs       sobe o túnel e grava o endereço no .env

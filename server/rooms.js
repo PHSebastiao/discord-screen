@@ -31,6 +31,22 @@ export const FONTES = new Set(['tela', 'camera']);
 // Sala é objeto em memória criado por qualquer pessoa autenticada: sem teto,
 // um laço de "criar sala" consome a RAM do processo.
 const MAX_ROOMS_PER_INSTANCE = 20;
+/**
+ * Quantos assistem pela conexão direta a uma mesma transmissão.
+ *
+ * Um só. Cada um a mais seria outro envio inteiro e outra codificação na máquina
+ * de quem transmite; pelo relay, do segundo em diante, a subida para em dois
+ * envios, com a plateia que for. Com servidor de mídia nem isso: é sempre um.
+ */
+const MAX_DIRETOS = 1;
+
+/**
+ * Assina a entrada no servidor de mídia: (sala, identidade, publica) => token.
+ * Null enquanto não houver um configurado (veja sfu.js).
+ */
+let assinarSfu = null;
+export const usarSfu = (assinar) => (assinarSfu = assinar);
+
 const MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
 
 // Intervalo mínimo entre dois pedidos de keyframe para a mesma transmissão.
@@ -632,6 +648,13 @@ export function attachBroadcaster(room, ws, info, fonte = 'tela') {
     // undefined = nunca dito. Vira true/false no primeiro espectador, e é o que
     // impede o servidor de repetir o mesmo recado a cada entrada e saída.
     chunksLigados: undefined,
+    // A sala no servidor de mídia, uma por transmissão. Null: vai sem ele.
+    sfuSala: null,
+    sfuPedido: false,
+    // Quem tem a conexão direta com esta transmissão.
+    diretos: new Set(),
+    // Quem já tentou a direta e não conseguiu: não ocupa a vaga de novo.
+    semDireta: new WeakSet(),
   };
   room.broadcasters.set(chave, entry);
   room.slots.set(slot, entry);
@@ -643,8 +666,13 @@ export function attachBroadcaster(room, ws, info, fonte = 'tela') {
   return entry;
 }
 
-export function startStream(room, entry) {
+export function startStream(room, entry, { sfu = false } = {}) {
   entry.streaming = true;
+  // Aleatória: uma permissão da transmissão passada não abre a próxima.
+  entry.sfuSala = sfu && assinarSfu ? `tela-${crypto.randomBytes(12).toString('hex')}` : null;
+  entry.sfuPedido = false;
+  entry.diretos.clear();
+  entry.semDireta = new WeakSet();
   entry.startedAt = Date.now();
   entry.config = null;
   entry.audioConfig = null;
@@ -824,7 +852,49 @@ function atualizarCodecs(room, entry) {
   sendJson(entry.ws, { type: 'codecs', lista });
 }
 
-export function watch(room, ws, slot, codecs) {
+/**
+ * Convida para um caminho melhor que o relay.
+ *
+ * É só um convite: enquanto ele não abre — e pode nunca abrir — os quadros
+ * continuam chegando pelo relay, que já começou.
+ */
+function convidar(entry, ws) {
+  if (entry.sfuSala && ws.__sfu) {
+    if (!entry.sfuPedido) {
+      entry.sfuPedido = true;
+      sendJson(entry.ws, { type: 'sfu', token: assinarSfu(entry.sfuSala, 'transmissor', true) });
+    }
+    sendJson(ws, {
+      type: 'sfu',
+      slot: entry.slot,
+      token: assinarSfu(entry.sfuSala, ws.__peerId, false),
+    });
+    return;
+  }
+  // Com servidor de mídia no ar a subida já tem dono: o relay atende quem sobrou.
+  if (entry.sfuSala || entry.diretos.size >= MAX_DIRETOS || entry.semDireta.has(ws)) return;
+  entry.diretos.add(ws);
+  sendJson(entry.ws, { type: 'rtc-want', peer: ws.__peerId });
+}
+
+/** Quem transmite não conseguiu publicar no servidor de mídia: valem os outros. */
+export function sfuFalhou(room, entry) {
+  if (!entry.sfuSala) return;
+  entry.sfuSala = null;
+  for (const v of room.viewers) {
+    if (!v.__watching?.has(entry.slot)) continue;
+    // Volta ao relay já aqui, sem esperar resposta: ela chegaria depois do
+    // convite novo, e o desfaria.
+    v.__rtc.delete(entry.slot);
+    v.__primed.delete(entry.slot);
+    sendJson(v, { type: 'sfu-fim', slot: entry.slot });
+    convidar(entry, v);
+  }
+  requestKeyframe(entry, { urgente: true });
+  atualizarChunks(room, entry);
+}
+
+export function watch(room, ws, slot, codecs, { sfu = false } = {}) {
   const entry = room.slots.get(slot);
   if (!entry || !entry.streaming) return;
   // Repetir o pedido não muda nada, mas custaria um broadcast de estado para a
@@ -851,10 +921,8 @@ export function watch(room, ws, slot, codecs) {
   }
   requestKeyframe(entry);
 
-  // Convida o transmissor a abrir uma conexão direta com este espectador. É só
-  // um convite: enquanto ela não fecha — e ela pode nunca fechar — os quadros
-  // continuam chegando pelo relay, que já começou acima.
-  sendJson(entry.ws, { type: 'rtc-want', peer: ws.__peerId });
+  ws.__sfu = sfu;
+  convidar(entry, ws);
 
   atualizarChunks(room, entry);
   broadcastState(room);
@@ -911,6 +979,10 @@ export function rtcAtivo(room, ws, slot, ativo) {
 
   if (ativo) ws.__rtc.add(slot);
   else {
+    if (entry.diretos.has(ws)) {
+      entry.semDireta.add(ws);
+      soltarDireta(room, entry, ws);
+    }
     if (!ws.__rtc.delete(slot)) return;
     // Voltando ao relay, o decoder dele está frio: sem keyframe novo ele
     // descartaria tudo até o periódico, que é de segundos.
@@ -921,12 +993,21 @@ export function rtcAtivo(room, ws, slot, ativo) {
   atualizarChunks(room, entry);
 }
 
+/** Fecha a direta de alguém e passa a vaga a outro que esteja no relay. */
+function soltarDireta(room, entry, ws) {
+  if (!entry.diretos.delete(ws)) return;
+  sendJson(entry.ws, { type: 'rtc-bye', peer: ws.__peerId });
+  for (const v of room.viewers) {
+    if (v !== ws && v.__watching?.has(entry.slot)) convidar(entry, v);
+  }
+}
+
 /** Desfaz a conexão direta de um espectador com um slot, dos dois lados. */
 function encerrarPeer(room, ws, slot) {
   const entry = room.slots.get(slot);
   ws.__rtc?.delete(slot);
   if (!entry) return;
-  sendJson(entry.ws, { type: 'rtc-bye', peer: ws.__peerId });
+  soltarDireta(room, entry, ws);
   atualizarCodecs(room, entry);
   atualizarChunks(room, entry);
 }

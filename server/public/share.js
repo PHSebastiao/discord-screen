@@ -19,7 +19,7 @@ import {
   fonteIndisponivel,
   opcoesTela,
   soTemSomDeAba,
-} from '/shared/broadcaster.js?v=13';
+} from '/shared/broadcaster.js?v=14';
 
 const $ = (id) => document.getElementById(id);
 
@@ -438,6 +438,7 @@ function criarPainel(fonte) {
       // compartilhamento.
       streamPronto: previa,
       deviceId: camera ? dispositivo : null,
+      carregarSfu: () => import('/vendor/livekit-client.mjs?v=2.26.3'),
       onStatus: (s) => {
         // Repete a cada mudança de resolução: não pode apagar um aviso de som.
         if (el('status').classList.contains('aviso')) return;

@@ -8,10 +8,15 @@ import {
   criarPeer,
   suportaWebRTC,
   resumoPeer,
+  comEstereo,
   desvioDoPeer,
   MORTO,
   PRAZO_CONEXAO_MS,
 } from '../../shared/rtc.js';
+import { assistirNoSfu, enderecoSfu } from '../../shared/sfu.js';
+
+// À parte do resto: só baixa quem está num servidor que tem LiveKit.
+const carregarSfu = () => import('livekit-client');
 
 const $ = (id) => document.getElementById(id);
 
@@ -219,7 +224,7 @@ function watchSlot(slot) {
   const info = available.get(slot);
   if (!info) return;
   watching.add(slot);
-  ws?.send(JSON.stringify({ type: 'watch', slot, codecs: codecsQueToco }));
+  ws?.send(JSON.stringify({ type: 'watch', slot, codecs: codecsQueToco, sfu: suportaWebRTC() }));
   // O config pode já ter chegado; se não, ele chega logo e dispara o start.
   if (info.config) {
     openStream(slot, info.userId);
@@ -1107,7 +1112,7 @@ async function receberOferta(slot, sdp) {
     s.pc = pc;
 
     await pc.setRemoteDescription(sdp);
-    const answer = await pc.createAnswer();
+    const answer = comEstereo(await pc.createAnswer());
     await pc.setLocalDescription(answer);
     enviarRtc(slot, { kind: 'answer', sdp: pc.localDescription });
 
@@ -1123,6 +1128,61 @@ async function receberOferta(slot, sdp) {
   } catch (err) {
     console.warn('[rtc] resposta falhou:', err.message);
     desistirDoRtc(slot);
+  }
+}
+
+/**
+ * O convite do servidor de mídia: a mesma troca da conexão direta, por outra porta.
+ *
+ * Pode chegar antes de a tela existir aqui, então espera por ela.
+ */
+async function entrarNoSfu(slot) {
+  const info = available.get(slot);
+  const s = streams.get(slot);
+  if (!s || !info?.sfuToken) return;
+  const token = info.sfuToken;
+  info.sfuToken = null;
+  fecharPeer(s);
+
+  const minha = {};
+  s.sfuEmCurso = minha;
+  const valendo = () => streams.get(slot) === s && s.sfuEmCurso === minha;
+
+  clearTimeout(s.prazoRtc);
+  // Mais folga que a direta: do outro lado, o primeiro a assistir espera quem
+  // transmite carregar e publicar.
+  s.prazoRtc = setTimeout(() => {
+    if (valendo() && !s.viaRtc) desistirDoRtc(slot);
+  }, PRAZO_CONEXAO_MS * 2);
+  s.video.addEventListener(
+    'loadeddata',
+    () => {
+      if (valendo()) assumirRtc(slot);
+    },
+    { once: true },
+  );
+
+  try {
+    const lk = await carregarSfu();
+    if (!valendo()) return;
+    const pc = await assistirNoSfu({
+      lk,
+      url: enderecoSfu(P),
+      token,
+      onStream: (stream) => {
+        if (!valendo()) return;
+        s.video.srcObject = stream;
+        s.video.play().catch(() => {});
+      },
+      onFim: () => {
+        if (valendo()) desistirDoRtc(slot);
+      },
+    });
+    if (!valendo()) return pc.close();
+    s.pc = pc;
+  } catch (err) {
+    console.warn('[sfu]', err.message);
+    if (valendo()) desistirDoRtc(slot);
   }
 }
 
@@ -1169,7 +1229,7 @@ function assumirRtc(slot) {
  * casos o relay é o destino, e ele nunca precisou ser religado do lado de cá:
  * basta o servidor voltar a mandar os bytes, e é isso que o aviso faz.
  */
-function desistirDoRtc(slot) {
+function desistirDoRtc(slot, { avisar = true } = {}) {
   const s = streams.get(slot);
   if (!s) return;
 
@@ -1190,10 +1250,13 @@ function desistirDoRtc(slot) {
     renderBar();
   }
 
-  if (watching.has(slot)) ws?.send(JSON.stringify({ type: 'rtc-ativo', slot, on: false }));
+  if (avisar && watching.has(slot)) {
+    ws?.send(JSON.stringify({ type: 'rtc-ativo', slot, on: false }));
+  }
 }
 
 function fecharPeer(s) {
+  s.sfuEmCurso = null;
   clearTimeout(s.prazoRtc);
   s.prazoRtc = null;
   s.viaRtc = false;
@@ -1272,7 +1335,7 @@ function ensureStatsTimer() {
     // última medição, o que é pior que não mostrar nada.
     if (s.viaRtc) {
       const m = medidaDe(s);
-      $('pVia').textContent = 'WebRTC (direto)';
+      $('pVia').textContent = s.pc?.sfu ? 'WebRTC (servidor)' : 'WebRTC (direto)';
       $('pRes').textContent = m.w ? `${m.w}×${m.h}` : '—';
       $('pFps').textContent = quadrosDoVideo(s);
       $('pJitter').textContent = 'do WebRTC';
@@ -1975,6 +2038,17 @@ function connect() {
     const msg = JSON.parse(e.data);
 
     // Sinalização da conexão direta, repassada por quem transmite.
+    if (msg.type === 'sfu') {
+      const info = available.get(msg.slot);
+      if (info) info.sfuToken = msg.token;
+      entrarNoSfu(msg.slot);
+      return;
+    }
+    if (msg.type === 'sfu-fim') {
+      // O servidor já nos pôs de volta no relay antes de mandar isto.
+      if (streams.has(msg.slot)) desistirDoRtc(msg.slot, { avisar: false });
+      return;
+    }
     if (msg.type === 'rtc' && Number.isInteger(msg.slot)) {
       if (msg.payload?.kind === 'offer') receberOferta(msg.slot, msg.payload.sdp);
       else if (msg.payload?.kind === 'ice') receberIce(msg.slot, msg.payload.candidate);
@@ -2026,6 +2100,7 @@ function connect() {
         // sozinho, entao o lugar so precisa existir na primeira vez.
         if (!streams.has(msg.slot)) openStream(msg.slot, info?.userId ?? msg.slot);
         startStream(msg.slot, msg.config);
+        entrarNoSfu(msg.slot);
       }
     } else if (msg.type === 'audio-config') {
       // Pode chegar antes de eu pedir para assistir; aí não há o que ligar, e
@@ -2371,6 +2446,7 @@ async function broadcastFromHere() {
     bitrate: AJUSTES.bitrate,
     fps: AJUSTES.fps,
     audio: true,
+    carregarSfu,
     onAviso: (m) => toast(m, true),
     onEnd: () => {
       myBroadcast = null;

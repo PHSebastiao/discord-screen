@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
 import express from 'express';
 import { WebSocketServer } from 'ws';
@@ -11,6 +12,7 @@ import { signToken, verifyToken } from './tokens.js';
 import * as R from './rooms.js';
 import { systemSnapshot, startSampling } from './system.js';
 import { buildAdminDashboard } from './admin.js';
+import * as Sfu from './sfu.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '..', '.env') });
@@ -27,6 +29,10 @@ const {
   PORT = 3001,
   NODE_ENV = 'development',
 } = process.env;
+
+// Servidor de mídia: opcional, e null quando não há um configurado.
+const lk = Sfu.lerConfig();
+if (lk) R.usarSfu((sala, identidade, publica) => Sfu.permissao(lk, { sala, identidade, publica }));
 
 // Uma barra sobrando no fim se propaga: o shareUrl vira "//share.html" e o
 // redirect do OAuth vira "//auth/callback", que não bate com o endereço
@@ -170,6 +176,20 @@ app.use(
   express.static(path.join(__dirname, '..', 'shared'), {
     setHeaders: (res) => res.setHeader('Cache-Control', 'no-store'),
   }),
+);
+
+Sfu.rotas(app, lk);
+
+// O livekit-client da página de captura, que não passa pelo Vite. A versão vai na
+// URL (veja share.js), então pode ficar em cache.
+app.get('/vendor/livekit-client.mjs', (_req, res) =>
+  res.sendFile(
+    path.join(
+      path.dirname(createRequire(import.meta.url).resolve('livekit-client')),
+      'livekit-client.esm.mjs',
+    ),
+    { maxAge: '30d', immutable: true },
+  ),
 );
 
 // ------------------------------------------------------------------ OAuth
@@ -923,11 +943,15 @@ const server = createServer(app);
 // um quadro gigante de um transmissor adulterado sairia multiplicado por N. Um
 // keyframe 1080p a 5 Mbps não passa de algumas centenas de KB.
 const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
+// À parte do `wss`: o que passa por aqui é do LiveKit, e não da sala.
+const wssSfu = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
 
 server.on('upgrade', (req, socket, head) => {
   // O proxy do Discord entrega o caminho com o prefixo /.proxy/.
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname.replace(/^\/\.proxy/, '');
+
+  if (Sfu.atenderUpgrade(lk, wssSfu, req, socket, head, url, pathname)) return;
 
   if (pathname !== '/ws') {
     socket.destroy();
@@ -1027,7 +1051,7 @@ function handleBroadcaster(ws, room, info, fonte) {
     }
 
     if (msg.type === 'start') {
-      R.startStream(room, entry);
+      R.startStream(room, entry, { sfu: msg.sfu === true });
       console.log(`[room ${room.id}] stream iniciada por ${info.name}`);
     } else if (msg.type === 'config' && msg.config) {
       R.setConfig(room, entry, msg.config);
@@ -1037,6 +1061,9 @@ function handleBroadcaster(ws, room, info, fonte) {
       console.log(`[room ${room.id}] audio de ${info.name}: ${msg.config.codec}`);
     } else if (msg.type === 'rtc' && typeof msg.peer === 'string' && msg.payload) {
       R.rtcParaViewer(room, entry, msg.peer, msg.payload);
+    } else if (msg.type === 'sfu-falhou') {
+      R.sfuFalhou(room, entry);
+      console.warn(`[room ${room.id}] ${info.name} sem servidor de mídia`);
     } else if (msg.type === 'stop') {
       R.stopStream(room, entry);
       console.log(`[room ${room.id}] stream parada por ${info.name}`);
@@ -1070,7 +1097,7 @@ function handleViewer(ws, room, auth) {
     }
 
     if (msg.type === 'watch' && Number.isInteger(msg.slot)) {
-      R.watch(room, ws, msg.slot, msg.codecs);
+      R.watch(room, ws, msg.slot, msg.codecs, { sfu: msg.sfu === true });
       return;
     }
 

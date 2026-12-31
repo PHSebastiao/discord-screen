@@ -5,7 +5,7 @@
  * testes deste arquivo. Cada cenário usa uma instância própria — o id do canal
  * de voz — e é isso que os mantém isolados sem precisar zerar nada.
  */
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as R from './rooms.js';
 
 let sequencia = 0;
@@ -991,6 +991,100 @@ describe('WebRTC', () => {
     R.rtcAtivo(room, viewer, entry.slot, true);
 
     expect(viewer.__rtc.has(entry.slot)).toBe(false);
+  });
+});
+
+describe('subida que não cresce com a plateia', () => {
+  const pedidos = (ws, tipo) => ws.mensagens().filter((m) => m.type === tipo);
+  const entrar = (room, entry, id, opcoes) => {
+    const v = socket();
+    R.attachViewer(room, v, pessoa(id));
+    R.watch(room, v, entry.slot, [], opcoes);
+    return v;
+  };
+
+  describe('sem servidor de mídia', () => {
+    it('dá a direta a um só, e deixa os outros no relay', () => {
+      const { room, ws, entry } = comTransmissao();
+      entrar(room, entry, 'b');
+      entrar(room, entry, 'c');
+      // O primeiro, que já assistia, é quem tem a vaga.
+      expect(entry.diretos.size).toBe(1);
+      expect(pedidos(ws, 'rtc-want')).toHaveLength(0);
+    });
+
+    it('passa a vaga quando quem a tinha sai', () => {
+      const { room, viewer, ws, entry } = comTransmissao();
+      const b = entrar(room, entry, 'b');
+      R.unwatch(room, viewer, entry.slot);
+      expect(pedidos(ws, 'rtc-want').at(-1).peer).toBe(b.__peerId);
+    });
+
+    it('passa a vaga quando a direta não fecha, e não insiste em quem falhou', () => {
+      const { room, viewer, ws, entry } = comTransmissao();
+      const b = entrar(room, entry, 'b');
+      R.rtcAtivo(room, viewer, entry.slot, false);
+      expect(pedidos(ws, 'rtc-want').at(-1).peer).toBe(b.__peerId);
+
+      R.rtcAtivo(room, b, entry.slot, false);
+      expect(pedidos(ws, 'rtc-want')).toHaveLength(1);
+    });
+  });
+
+  describe('com servidor de mídia', () => {
+    beforeEach(() => R.usarSfu((sala, id, publica) => `${sala}|${id}|${publica}`));
+    afterEach(() => R.usarSfu(null));
+
+    const transmitindo = () => {
+      const base = comTransmissao({ assistindo: false });
+      R.startStream(base.room, base.entry, { sfu: true });
+      base.ws.limpar();
+      return base;
+    };
+
+    it('pede uma publicação só, e uma entrada para cada um que assiste', () => {
+      const { room, ws, entry } = transmitindo();
+      const b = entrar(room, entry, 'b', { sfu: true });
+      const c = entrar(room, entry, 'c', { sfu: true });
+
+      const [pub, ...resto] = pedidos(ws, 'sfu');
+      expect(resto).toHaveLength(0);
+      expect(pub.token).toMatch(/\|transmissor\|true$/);
+      const sala = pub.token.split('|')[0];
+      expect(pedidos(b, 'sfu')[0].token).toBe(`${sala}|${b.__peerId}|false`);
+      expect(pedidos(c, 'sfu')[0].token).toBe(`${sala}|${c.__peerId}|false`);
+      expect(pedidos(ws, 'rtc-want')).toHaveLength(0);
+    });
+
+    it('usa outra sala a cada transmissão', () => {
+      const { room, entry } = transmitindo();
+      const antes = entry.sfuSala;
+      R.startStream(room, entry, { sfu: true });
+      expect(entry.sfuSala).not.toBe(antes);
+    });
+
+    it('deixa no relay quem não sabe usar, sem abrir outra subida', () => {
+      const { room, ws, entry } = transmitindo();
+      const b = entrar(room, entry, 'b');
+      expect(pedidos(b, 'sfu')).toHaveLength(0);
+      expect(ws.tipos()).not.toContain('rtc-want');
+    });
+
+    it('volta aos outros caminhos quando a publicação falha', () => {
+      const { room, ws, entry } = transmitindo();
+      const b = entrar(room, entry, 'b', { sfu: true });
+      R.rtcAtivo(room, b, entry.slot, true);
+      ws.limpar();
+
+      R.sfuFalhou(room, entry);
+      R.sfuFalhou(room, entry);
+
+      expect(pedidos(b, 'sfu-fim')).toHaveLength(1);
+      expect(pedidos(ws, 'rtc-want')).toHaveLength(1);
+      expect(pedidos(ws, 'chunks')).toEqual([{ type: 'chunks', on: true }]);
+      R.pushChunk(room, entry, quadro(entry.slot, KEYFRAME));
+      expect(b.binarios()).toHaveLength(1);
+    });
   });
 });
 

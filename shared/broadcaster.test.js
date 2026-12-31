@@ -604,7 +604,7 @@ describe('start', () => {
   it('avisa o servidor que a transmissão começou', async () => {
     const { ws } = await noAr();
 
-    expect(ws.mensagens()).toContainEqual({ type: 'start' });
+    expect(ws.mensagens()).toContainEqual({ type: 'start', sfu: false });
   });
 
   it('desiste quando nenhum codec serve, e solta a captura', async () => {

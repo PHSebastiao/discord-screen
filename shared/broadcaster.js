@@ -7,6 +7,7 @@ import {
   suportaWebRTC,
   MORTO,
 } from './rtc.js';
+import { publicarNoSfu, enderecoSfu } from './sfu.js';
 
 /**
  * Pipeline de transmissão: captura → codifica → envia.
@@ -318,6 +319,8 @@ export function createBroadcaster({
   streamPronto = null,
   // Qual câmera, quando há mais de uma. Ignorado pela tela, que não tem lista.
   deviceId = null,
+  // Traz o livekit-client. Sem ele a transmissão funciona sem servidor de mídia.
+  carregarSfu = null,
   onStatus,
   onStats,
   onEnd,
@@ -344,6 +347,10 @@ export function createBroadcaster({
   // é só a chave — quem é a pessoa não interessa para negociar transporte.
   const peers = new Map(); // peerId -> RTCPeerConnection
   const senderDoSom = new WeakMap(); // RTCPeerConnection -> RTCRtpSender
+  // A publicação no servidor de mídia: uma só, seja qual for a plateia.
+  let sfu = null;
+  let vezSfu = 0;
+
   // Quadros ainda precisam subir pelo relay? Falso só quando todo mundo que
   // assiste está na conexão direta, e o servidor é quem sabe disso.
   let enviarChunks = true;
@@ -412,7 +419,7 @@ export function createBroadcaster({
     });
     encoder.configure(config);
 
-    ws.send(JSON.stringify({ type: 'start' }));
+    ws.send(JSON.stringify({ type: 'start', sfu: Boolean(carregarSfu && suportaWebRTC()) }));
 
     running = true;
     wantKeyframe = true;
@@ -510,6 +517,7 @@ export function createBroadcaster({
    */
   async function trocarCodec(lista) {
     codecsAceitos = new Set(Array.isArray(lista) ? lista : []);
+    sfu?.trocarCodecs(codecsAceitos).catch(() => {});
     if (!config) return;
 
     const nova = await pickConfig(config.width, config.height);
@@ -819,6 +827,7 @@ export function createBroadcaster({
         ?.replaceTrack(faixa)
         .catch((err) => console.warn('[rtc] troca do som falhou:', err.message));
     }
+    await sfu?.trocarSom(faixa).catch(() => {});
     // Sem isto a aba de origem segue marcada como compartilhada.
     if (anterior !== faixa) anterior?.stop();
   }
@@ -1240,6 +1249,7 @@ export function createBroadcaster({
         // Alguém entrou na sala e precisa de um ponto de partida.
         else if (msg.type === 'need-keyframe') wantKeyframe = true;
         else if (msg.type === 'codecs') trocarCodec(msg.lista);
+        else if (msg.type === 'sfu') abrirSfu(msg.token);
         else if (msg.type === 'rtc-want') abrirPeer(msg.peer);
         else if (msg.type === 'rtc') receberRtc(msg.peer, msg.payload);
         else if (msg.type === 'rtc-bye') fecharPeer(msg.peer);
@@ -1278,6 +1288,54 @@ export function createBroadcaster({
   function enviarRtc(peerId, payload) {
     if (ws?.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({ type: 'rtc', peer: peerId, payload }));
+  }
+
+  /**
+   * Publica no servidor de mídia, na primeira vez que alguém assiste.
+   *
+   * Se não der, avisa: o servidor volta a oferecer os outros caminhos. Até a
+   * primeira imagem chegar por aqui, quem assiste está vendo pelo relay.
+   */
+  async function abrirSfu(token) {
+    if (!stream) return;
+    // Outro convite é outra sala: a conexão com o servidor caiu e voltou.
+    const vez = ++vezSfu;
+    sfu?.sair();
+    sfu = null;
+    const falhou = (motivo) => {
+      if (vez !== vezSfu) return;
+      sfu = null;
+      if (!running || ws?.readyState !== WebSocket.OPEN) return;
+      console.warn('[sfu] sem servidor de mídia:', motivo);
+      ws.send(JSON.stringify({ type: 'sfu-falhou' }));
+    };
+
+    const video = stream.getVideoTracks()[0];
+    const som = somAtual;
+    try {
+      const nova = await publicarNoSfu({
+        lk: await carregarSfu(),
+        url: enderecoSfu(apiBase),
+        token,
+        video,
+        audio: som,
+        bitrate,
+        fps,
+        fonte,
+        aceitos: codecsAceitos,
+        onFim: falhou,
+      });
+      if (!running || vez !== vezSfu) return nova.sair();
+      sfu = nova;
+      // O que mudou enquanto ela abria.
+      if (somAtual !== som) sfu.trocarSom(somAtual).catch(() => {});
+      const atual = stream.getVideoTracks()[0];
+      if (atual !== video) sfu.trocarVideo(atual).catch(() => {});
+      sfu.trocarCodecs(codecsAceitos).catch(() => {});
+      sfu.ajustar({ bitrate, fps }).catch(() => {});
+    } catch (err) {
+      falhou(err.message);
+    }
   }
 
   /**
@@ -1432,6 +1490,7 @@ export function createBroadcaster({
     // A tela nova traz a própria faixa de som; a antiga morreu com o stream.
     await assumirSom(prepararSom(track, fresh));
     await trocarNosPeers(track);
+    await sfu?.trocarVideo(track).catch(() => {});
     // A tela nova pode ter outro tamanho.
     for (const pc of peers.values()) {
       await ajustarEnvio(pc, { bitrate, fonte, fps, escala: reducao() });
@@ -1469,12 +1528,15 @@ export function createBroadcaster({
     for (const pc of peers.values()) {
       ajustarEnvio(pc, { bitrate, fonte, fps, escala: reducao() });
     }
+    sfu?.ajustar({ bitrate, fps }).catch(() => {});
   }
 
   const getSettings = () => ({ bitrate, fps });
 
   function cleanup() {
     fecharPeers();
+    sfu?.sair();
+    sfu = null;
     stream?.getTracks().forEach((t) => t.stop());
     stream = null;
     somAtual?.stop();

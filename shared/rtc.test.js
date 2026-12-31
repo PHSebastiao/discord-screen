@@ -23,6 +23,7 @@ import {
   desvioDoPeer,
   resumoPeer,
   preferirCodecs,
+  comEstereo,
   comPartida,
 } from './rtc.js';
 
@@ -429,6 +430,20 @@ describe('preferirCodecs', () => {
 
   it('segue calado em navegador sem o recurso', async () => {
     await expect(preferirCodecs({}, {})).resolves.toBeUndefined();
+  });
+});
+
+describe('comEstereo', () => {
+  it('pede dois canais no Opus, e só nele', () => {
+    const sdp = 'a=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10\r\na=fmtp:49 x=1\r\n';
+    const r = comEstereo({ type: 'answer', sdp }).sdp;
+    expect(r).toContain('a=fmtp:111 minptime=10;stereo=1;');
+    expect(r).toContain('a=fmtp:49 x=1\r\n');
+  });
+
+  it('deixa como está quando não há som', () => {
+    const sdp = { type: 'answer', sdp: 'm=video 9\r\n' };
+    expect(comEstereo(sdp)).toBe(sdp);
   });
 });
 

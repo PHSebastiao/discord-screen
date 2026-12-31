@@ -102,6 +102,30 @@ const CODECS_RTC = [
   },
 ];
 
+/** Esta máquina codifica isto na placa de vídeo, neste tamanho e nesta taxa? */
+async function porHardware({ mime, tipo }, { width, height, fps, bitrate }) {
+  try {
+    const info = await navigator.mediaCapabilities.encodingInfo({
+      type: 'webrtc',
+      video: { contentType: tipo ?? mime, width, height, framerate: fps, bitrate },
+    });
+    return info.supported && info.powerEfficient;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * O codec para uma imagem só, que serve a todos: o melhor que a placa codifica
+ * entre os que todo mundo toca. `aceitos` vem do servidor (ver `codecs`).
+ */
+export async function melhorCodec(aceitos, alvo) {
+  const [av1, h265] = CODECS_RTC;
+  if (aceitos.has('av1') && (await porHardware(av1, alvo))) return 'av1';
+  if (aceitos.has('hevc') && (await porHardware(h265, alvo))) return 'h265';
+  return 'h264';
+}
+
 /**
  * Põe na frente da oferta o que esta máquina codifica por hardware.
  *
@@ -112,24 +136,12 @@ const CODECS_RTC = [
  * É ordem, não exigência: quem assiste responde com o primeiro da lista que
  * souber decodificar, e por isso nada é removido.
  */
-export async function preferirCodecs(transceiver, { width, height, fps, bitrate } = {}) {
+export async function preferirCodecs(transceiver, alvo = {}) {
   const todos = globalThis.RTCRtpSender?.getCapabilities?.('video')?.codecs;
   if (!todos?.length || !transceiver?.setCodecPreferences) return;
 
-  const porHardware = async ({ mime, tipo }) => {
-    try {
-      const info = await navigator.mediaCapabilities.encodingInfo({
-        type: 'webrtc',
-        video: { contentType: tipo ?? mime, width, height, framerate: fps, bitrate },
-      });
-      return info.supported && info.powerEfficient;
-    } catch {
-      return false;
-    }
-  };
-
   const bons = [];
-  for (const c of CODECS_RTC) if (await porHardware(c)) bons.push(c);
+  for (const c of CODECS_RTC) if (await porHardware(c, alvo)) bons.push(c);
   bons.push({ mime: 'video/VP9', fmtp: 'profile-id=0' });
 
   const posto = (codec) => {
@@ -173,6 +185,24 @@ export function comPartida(sdp, bitrate) {
     );
   });
   return { type: sdp.type, sdp: partes.join('') };
+}
+
+/**
+ * Pede o som em estéreo. Vale na resposta de quem recebe.
+ *
+ * Sem isto o Chrome junta os dois canais num só, e o jogo perde a direção de cada
+ * som: é o padrão dele para voz, que é para o que o WebRTC foi feito.
+ */
+export function comEstereo(sdp) {
+  const pt = /^a=rtpmap:(\d+) opus\/48000\/2/im.exec(sdp?.sdp ?? '')?.[1];
+  if (!pt) return sdp;
+  return {
+    type: sdp.type,
+    sdp: sdp.sdp.replace(
+      new RegExp(`^(a=fmtp:${pt} [^\\r\\n]*)`, 'm'),
+      '$1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000',
+    ),
+  };
 }
 
 /**

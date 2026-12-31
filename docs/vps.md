@@ -36,7 +36,8 @@ No console da Oracle: **Compute → Instances → Create instance**.
 - Shape: **Ampere A1.Flex**, 1 OCPU / 6 GB de RAM.
 - Chave SSH: cole a pública, ou deixe a Oracle gerar e baixe a privada.
 - Rede: a subnet precisa de uma **Security List** que permita **TCP 80 e 443**
-  de `0.0.0.0/0` (a padrão só abre o 22).
+  de `0.0.0.0/0` (a padrão só abre o 22). Para o servidor de mídia (passo 4.1),
+  também **TCP 7881** e **UDP 7882**.
 - Crie e anote o **IP público**.
 
 ### 1. Firewall da máquina
@@ -96,13 +97,43 @@ sudo chmod 600 .env
 ### 4. Subir
 
 ```bash
-docker compose -f infra/docker-compose.yml up -d --build
-docker compose -f infra/docker-compose.yml ps   # dois "running", app "healthy"
+docker compose --env-file .env -f infra/docker-compose.yml up -d --build
+docker compose --env-file .env -f infra/docker-compose.yml ps   # dois "running", app "healthy"
 ```
 
 O Caddy pede o certificado do Let's Encrypt sozinho. Para isso as portas 80 e
 443 precisam estar abertas na Security List **e** no firewall da máquina, e o
 DNS já apontando — se o certificado falhar, quase sempre é uma dessas três.
+
+### 4.1 Servidor de mídia (LiveKit)
+
+Sem ele, quem transmite envia a tela duas vezes assim que há dois assistindo.
+Com ele, uma — sejam dois ou dez: quem multiplica é a conexão do VPS.
+
+No `.env`:
+
+```
+LIVEKIT_CHAVE=sala
+LIVEKIT_SEGREDO=<gere com: openssl rand -hex 32>
+COMPOSE_PROFILES=transmissao
+```
+
+Abra **TCP 7881** e **UDP 7882** na Security List da Oracle e no firewall:
+
+```bash
+sudo iptables -I INPUT -p tcp --dport 7881 -j ACCEPT
+sudo iptables -I INPUT -p udp --dport 7882 -j ACCEPT
+sudo netfilter-persistent save
+docker compose --env-file .env -f infra/docker-compose.yml up -d --build
+```
+
+Rode da raiz do repositório, que é onde está o `.env`. Para conferir, assista a uma
+transmissão: o painel de estatísticas diz **WebRTC (servidor)**. Se disser relay ou
+direto, quase sempre é a UDP 7882 fechada na Security List.
+
+Não precisa de nada no Caddy nem no portal do Discord: a sinalização passa pelo
+próprio servidor. A saída do VPS é a taxa escolhida vezes quem assiste — quatro
+pessoas a 4 Mbps dão uns 7 GB por hora, dos 10 TB por mês da Oracle.
 
 ### 5. Domínio e Discord
 
@@ -217,6 +248,10 @@ sudo ufw enable
 
 A 3001 fica fechada de propósito: só o Caddy fala com ela, pelo localhost.
 
+O servidor de mídia também serve aqui: rode o `livekit-server` na mesma máquina,
+com as chaves do `.env`, e abra `7881/tcp` e `7882/udp`. O `LIVEKIT_INTERNO` já
+aponta para `http://127.0.0.1:7880` — a 7880 não se abre para fora.
+
 ## 8. Discord
 
 No portal, em https://discord.com/developers/applications:
@@ -241,7 +276,7 @@ Com Docker:
 ```bash
 cd ~/discord-screen
 git pull
-docker compose -f infra/docker-compose.yml up -d --build
+docker compose --env-file .env -f infra/docker-compose.yml up -d --build
 ```
 
 ## Quando algo der errado
@@ -255,8 +290,8 @@ Com Docker, os logs são do compose:
 
 ```bash
 cd ~/discord-screen
-docker compose -f infra/docker-compose.yml logs -f app     # o servidor
-docker compose -f infra/docker-compose.yml logs -f caddy   # certificado e proxy
+docker compose --env-file .env -f infra/docker-compose.yml logs -f app     # o servidor
+docker compose --env-file .env -f infra/docker-compose.yml logs -f caddy   # certificado e proxy
 curl -sI https://seu-dominio | grep -i x-frame             # não deve devolver nada
 ```
 

@@ -221,6 +221,11 @@ env_para_vps() {
     v=$(valor_env "$k")
     [[ -n "$v" ]] && printf '%s=%s\n' "$k" "$v"
   done
+  # Servidor de mídia: as chaves só existem entre os dois containers, então dá
+  # para gerar aqui em vez de perguntar.
+  v=$(valor_env LIVEKIT_SEGREDO)
+  [[ -z "$v" ]] && v=$(openssl rand -hex 32)
+  printf 'LIVEKIT_CHAVE=sala\nLIVEKIT_SEGREDO=%s\nCOMPOSE_PROFILES=transmissao\n' "$v"
   printf 'PORT=3001\nPUBLIC_ORIGIN=%s\nNODE_ENV=production\n' "$ORIGEM"
 }
 
@@ -232,11 +237,11 @@ DOMINIO=${DOMINIO%/}
 # ── 1. Oracle: IP e portas ────────────────────────────────────────────────
 
 stage "Oracle — IP e portas da VM"
-say "A VM já existe (Ubuntu 24.04). Preciso do IP público e da confirmação das portas 80/443."
+say "A VM já existe (Ubuntu 24.04). Preciso do IP público e da confirmação das portas."
 open_url "https://cloud.oracle.com"
 step "Compute → Instances → copie o Public IP address da sua VM."
 ask VPS_IP "IP público da VM:"
-step "Networking → Virtual Cloud Networks → sua VCN → Security Lists → adicione duas regras de Ingress: TCP 80 e TCP 443, origem 0.0.0.0/0. A padrão só abre o 22."
+step "Networking → Virtual Cloud Networks → sua VCN → Security Lists → adicione quatro regras de Ingress, origem 0.0.0.0/0: TCP 80, TCP 443, TCP 7881 e UDP 7882 (as duas últimas são do servidor de mídia). A padrão só abre o 22."
 warn "Os nomes dos menus mudam com o tempo — se não achar, procure \"Security Lists\" dentro da VCN."
 ask VPS_SSH "Usuário SSH (Enter para ubuntu):"
 [[ -z "$VPS_SSH" ]] && VPS_SSH="ubuntu"
@@ -251,13 +256,13 @@ pause
 
 # ── 2. Firewall da VM ─────────────────────────────────────────────────────
 
-stage "VPS — abrir 80 e 443 no firewall da VM"
+stage "VPS — abrir as portas no firewall da VM"
 say "A imagem Ubuntu da Oracle fecha tudo menos o SSH. Entre na VM por SSH"
 say "(${VPS_SSH}@${VPS_IP}) e cole este bloco:"
 bloco=$(cat <<'PASTE'
-for p in 80 443; do
-  sudo iptables -C INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || \
-    sudo iptables -I INPUT -p tcp --dport "$p" -j ACCEPT
+for p in tcp:80 tcp:443 tcp:7881 udp:7882; do
+  sudo iptables -C INPUT -p "${p%:*}" --dport "${p#*:}" -j ACCEPT 2>/dev/null || \
+    sudo iptables -I INPUT -p "${p%:*}" --dport "${p#*:}" -j ACCEPT
 done
 sudo netfilter-persistent save
 PASTE
@@ -297,9 +302,9 @@ cat > ~/discord-screen/.env <<'EOF'
 EOF
 chmod 600 ~/discord-screen/.env
 cd ~/discord-screen
-docker compose -f infra/docker-compose.yml up -d --build
-docker compose -f infra/docker-compose.yml ps
-docker compose -f infra/docker-compose.yml exec app node -e "fetch('http://127.0.0.1:3001/api/health').then(r=>r.json()).then(h=>console.log(h.ok?'saudavel':'ERRO',h))"
+docker compose --env-file .env -f infra/docker-compose.yml up -d --build
+docker compose --env-file .env -f infra/docker-compose.yml ps
+docker compose --env-file .env -f infra/docker-compose.yml exec app node -e "fetch('http://127.0.0.1:3001/api/health').then(r=>r.json()).then(h=>console.log(h.ok?'saudavel':'ERRO',h))"
 PASTE
 )
 bloco=${bloco//@@ENV@@/$(env_para_vps)}
