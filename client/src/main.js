@@ -723,7 +723,7 @@ function openTileMenu(x, y, slot, name) {
   // O cursor só aparece onde há som para ajustar: oferecer um controle que não
   // faz nada é pior do que não oferecer nenhum.
   const stream = streams.get(slot);
-  if (stream?.audio) menu.append(buildMenuVolume(stream.userId, name, slot));
+  if (stream?.som) menu.append(buildMenuVolume(stream.userId, name, slot));
 
   const item = document.createElement('button');
   item.textContent = `Parar de assistir ${name}`;
@@ -893,7 +893,7 @@ function renderBar() {
   cam.setAttribute('aria-label', rotuloCam);
 
   // O controle de som só existe quando há som para controlar.
-  const temSom = [...streams.values()].some((s) => s.audio);
+  const temSom = [...streams.values()].some((s) => s.som);
   $('volumeBox').hidden = !temSom;
   renderVolume();
 
@@ -943,6 +943,9 @@ function openStream(slot, userId) {
     }),
     // Só nasce quando a transmissão anuncia que tem som — nem toda tem.
     audio: null,
+    // A config do som, presente enquanto a transmissão tiver um. O decodificador
+    // acima só existe pelo relay; é esta que diz se há som para controlar.
+    som: null,
   };
 
   streams.set(slot, s);
@@ -952,6 +955,14 @@ function openStream(slot, userId) {
 function startAudio(slot, config) {
   const s = streams.get(slot);
   if (!s) return;
+
+  s.som = config;
+  // Pela conexão direta o som sai do <video>: decodificar o do relay também
+  // tocaria nada, porque os bytes dele não vêm para cá.
+  if (s.viaRtc) {
+    renderBar();
+    return;
+  }
 
   s.audio?.stop();
   s.audio = createAudio({ onError: (m) => toast(m, true), volume: volumeEfetivo(s.userId) });
@@ -1125,6 +1136,8 @@ function desistirDoRtc(slot) {
     s.started = false;
     const config = available.get(slot)?.config;
     if (config) s.player.start(config);
+    // O decodificador de som foi desligado quando a direta assumiu.
+    if (s.som) startAudio(slot, s.som);
     renderGrid();
     renderBar();
   }
@@ -1204,8 +1217,7 @@ function ensureStatsTimer() {
 
     // Quatro estados diferentes que, sem isto, parecem todos "sem som".
     if (s.viaRtc) {
-      const temSom = (s.video.srcObject?.getAudioTracks?.().length ?? 0) > 0;
-      if (!temSom) $('pSom').textContent = 'a transmissão não tem áudio';
+      if (!s.som) $('pSom').textContent = 'a transmissão não tem áudio';
       else if (volume === 0) $('pSom').textContent = 'silenciado aqui';
       else $('pSom').textContent = `tocando · ${Math.round(volume * 100)}%`;
     } else if (!s.audio) $('pSom').textContent = 'a transmissão não tem áudio';

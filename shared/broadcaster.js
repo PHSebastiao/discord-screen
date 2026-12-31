@@ -154,6 +154,18 @@ export function restricoesDeSom() {
 }
 
 /**
+ * O navegador desta máquina só entrega som de aba?
+ *
+ * No Linux o Chromium devolve janela e tela inteira sem faixa de áudio nenhuma,
+ * mesmo anunciando `restrictOwnAudio`. Serve só para orientar a pessoa: se um
+ * dia a faixa vier, quem decide sobre ela continua sendo o `somIsolado`.
+ */
+export function soTemSomDeAba() {
+  const ua = navigator.userAgent ?? '';
+  return /Linux/.test(ua) && !/Android/.test(ua);
+}
+
+/**
  * Opções da captura de tela.
  *
  * Exportada porque a prévia da página de captura precisa pedir exatamente o
@@ -251,6 +263,9 @@ export function createBroadcaster({
   let reader = null;
   let audioEncoder = null;
   let audioReader = null;
+  // A faixa de som no ar. Separada do `stream` porque pode vir de outra escolha
+  // (ver trocarSom), e quem chega depois precisa receber esta, não a de lá.
+  let somAtual = null;
   // Pediram som, mas a superfície escolhida traria o Discord junto. Guardado
   // para a interface poder oferecer a saída em vez de só avisar e esquecer.
   let somBloqueado = false;
@@ -262,6 +277,7 @@ export function createBroadcaster({
   // Uma conexão direta por espectador. O servidor nomeia cada um; aqui o nome
   // é só a chave — quem é a pessoa não interessa para negociar transporte.
   const peers = new Map(); // peerId -> RTCPeerConnection
+  const senderDoSom = new WeakMap(); // RTCPeerConnection -> RTCRtpSender
   // Quadros ainda precisam subir pelo relay? Falso só quando todo mundo que
   // assiste está na conexão direta, e o servidor é quem sabe disso.
   let enviarChunks = true;
@@ -360,7 +376,10 @@ export function createBroadcaster({
     // Pedir áudio não garante receber: em vários sistemas a caixa "compartilhar
     // o som" fica desmarcada, e o navegador devolve a tela sem faixa de som.
     const audioTrack = prepararSom(track, stream);
-    if (audioTrack) pumpAudio(audioTrack);
+    if (audioTrack) {
+      somAtual = audioTrack;
+      pumpAudio(audioTrack);
+    }
 
     return stream;
   }
@@ -439,6 +458,9 @@ export function createBroadcaster({
     return Boolean(navigator.mediaDevices.getSupportedConstraints?.().restrictOwnAudio);
   }
 
+  /** Vale a pena mandar a pessoa escolher uma janela para ter som? */
+  const janelaTemSom = () => somDeJanelaConfiavel() && !soTemSomDeAba();
+
   /**
    * Devolve a faixa de som, ou null quando ela traria a call de volta em eco.
    *
@@ -498,7 +520,7 @@ export function createBroadcaster({
       );
     }
     if (superficie === 'monitor') {
-      const comoLevar = somDeJanelaConfiavel()
+      const comoLevar = janelaTemSom()
         ? ' Compartilhe o jogo como janela para levar o som dele.'
         : '';
       return (
@@ -535,7 +557,7 @@ export function createBroadcaster({
     if (!faixa) {
       escolha.getTracks().forEach((t) => t.stop());
       throw new Error(
-        somDeJanelaConfiavel()
+        janelaTemSom()
           ? 'Essa escolha veio sem som. Escolha uma aba ou a janela do aplicativo e marque "Compartilhar o áudio".'
           : 'Essa escolha veio sem som. Escolha uma aba e marque "Compartilhar o áudio da guia".',
       );
@@ -546,9 +568,27 @@ export function createBroadcaster({
       throw new Error(
         superficie === 'window'
           ? 'Este navegador não isola o som por janela. Escolha uma aba.'
-          : 'Tela inteira traria o Discord junto e a call se ouviria. Escolha uma aba ou a janela do aplicativo.',
+          : 'Tela inteira traria o Discord junto e a call se ouviria. ' +
+              (janelaTemSom() ? 'Escolha uma aba ou a janela do aplicativo.' : 'Escolha uma aba.'),
       );
     }
+
+    somBloqueado = false;
+    faixa.addEventListener('ended', () => onAviso?.('A fonte do som foi fechada.'));
+    await assumirSom(faixa);
+    return faixa;
+  }
+
+  /**
+   * Põe esta faixa no ar no lugar da anterior, nos dois caminhos.
+   *
+   * Relay e conexão direta juntos de propósito: quem já está na direta não
+   * recebe nada do relay, e trocar só lá deixava essa pessoa sem som enquanto
+   * a página de captura dizia que estava tudo certo.
+   */
+  async function assumirSom(faixa) {
+    const anterior = somAtual;
+    somAtual = faixa;
 
     // Encerra o laço anterior antes de abrir outro, senão os dois alimentam o
     // mesmo encoder e a fila estoura.
@@ -563,10 +603,15 @@ export function createBroadcaster({
     }
     audioEncoder = null;
 
-    somBloqueado = false;
-    faixa.addEventListener('ended', () => onAviso?.('A fonte do som foi fechada.'));
-    pumpAudio(faixa);
-    return faixa;
+    if (faixa) pumpAudio(faixa);
+    for (const pc of peers.values()) {
+      await senderDoSom
+        .get(pc)
+        ?.replaceTrack(faixa)
+        .catch((err) => console.warn('[rtc] troca do som falhou:', err.message));
+    }
+    // Sem isto a aba de origem segue marcada como compartilhada.
+    if (anterior !== faixa) anterior?.stop();
   }
 
   // -------------------------------------------------------------------- áudio
@@ -1048,7 +1093,16 @@ export function createBroadcaster({
       });
       peers.set(peerId, pc);
 
-      for (const track of stream.getTracks()) pc.addTrack(track, stream);
+      for (const track of stream.getVideoTracks()) pc.addTrack(track, stream);
+      // O lugar do som vai na oferta mesmo sem som: ligá-lo no meio vira um
+      // replaceTrack, em vez de uma renegociação com cada espectador.
+      if (audio) {
+        const { sender } = pc.addTransceiver(somAtual ?? 'audio', {
+          direction: 'sendonly',
+          streams: [stream],
+        });
+        senderDoSom.set(pc, sender);
+      }
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
@@ -1159,13 +1213,8 @@ export function createBroadcaster({
     }
 
     // A tela nova traz a própria faixa de som; a antiga morreu com o stream.
-    await audioReader?.cancel().catch(() => {});
-    audioReader = null;
-    const novoAudio = prepararSom(track, fresh);
-    if (novoAudio && audioEncoder) pumpAudio(novoAudio);
-
+    await assumirSom(prepararSom(track, fresh));
     await trocarNosPeers(track);
-    if (novoAudio) await trocarNosPeers(novoAudio);
 
     return fresh;
   }
@@ -1205,6 +1254,8 @@ export function createBroadcaster({
     fecharPeers();
     stream?.getTracks().forEach((t) => t.stop());
     stream = null;
+    somAtual?.stop();
+    somAtual = null;
     video?.remove();
     video = null;
     stage = null;

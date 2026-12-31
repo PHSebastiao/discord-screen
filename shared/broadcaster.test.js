@@ -268,6 +268,10 @@ class PeerFalso {
     this.senders.push(sender);
     return sender;
   }
+  addTransceiver(faixa, { streams } = {}) {
+    const sender = this.addTrack(typeof faixa === 'string' ? null : faixa, streams?.[0]);
+    return { sender };
+  }
   getSenders() {
     return this.senders;
   }
@@ -1271,6 +1275,49 @@ describe('trocarSom', () => {
     // O vídeo da segunda escolha não interessa: viemos só pelo som.
     expect(nova.getVideoTracks()[0].parada).toBe(true);
     expect(ws.mensagens().filter((m) => m.type === 'audio-config')).not.toHaveLength(0);
+  });
+
+  it('leva o som novo a quem já está na conexão direta', async () => {
+    const { b, ws } = await noAr({ audio: true }, telaSimples());
+    ws.receber({ type: 'rtc-want', peer: 'p1' });
+    await respirar(8);
+    // O lugar do som já foi na oferta, vazio: trocar não renegocia.
+    expect(peers[0].senders).toHaveLength(2);
+
+    prepararCaptura(escolha('browser'));
+    const faixa = await b.trocarSom();
+
+    expect(peers[0].senders[1].substituidas).toEqual([faixa]);
+    expect(peers).toHaveLength(1);
+  });
+
+  it('quem chega depois da troca recebe o som novo na oferta', async () => {
+    const { b, ws } = await noAr({ audio: true }, telaSimples());
+    prepararCaptura(escolha('browser'));
+    const faixa = await b.trocarSom();
+
+    ws.receber({ type: 'rtc-want', peer: 'p1' });
+    await respirar(8);
+
+    expect(peers[0].senders[1].track).toBe(faixa);
+  });
+
+  it('solta a fonte do som quando a transmissão acaba', async () => {
+    const { b } = await noAr({ audio: true }, telaSimples());
+    prepararCaptura(escolha('browser'));
+    const faixa = await b.trocarSom();
+
+    b.stop();
+
+    expect(faixa.parada).toBe(true);
+  });
+
+  it('no Linux não manda escolher janela, que lá vem sempre sem som', async () => {
+    navigator.userAgent = 'Mozilla/5.0 (X11; Linux x86_64)';
+    const { b } = await noAr({ audio: true }, telaSimples());
+    prepararCaptura(escolha('window', false));
+
+    await expect(b.trocarSom()).rejects.toThrow(/Escolha uma aba e marque/);
   });
 
   it('recusa uma escolha que veio sem som', async () => {

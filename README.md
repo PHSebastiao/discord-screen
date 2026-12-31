@@ -159,6 +159,10 @@ volume, ou clica nele para silenciar.
 
 > Som funciona no Chrome, Edge, Brave e Opera.
 
+**No Linux, só aba tem som.** O navegador entrega janela e tela inteira sem
+áudio nenhum. Para mostrar a tela toda com som, transmita e depois clique em
+**"Som de uma aba"**.
+
 ---
 
 ## Deu errado?

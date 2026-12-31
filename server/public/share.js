@@ -18,7 +18,8 @@ import {
   supportError,
   fonteIndisponivel,
   opcoesTela,
-} from '/shared/broadcaster.js?v=8';
+  soTemSomDeAba,
+} from '/shared/broadcaster.js?v=9';
 
 const $ = (id) => document.getElementById(id);
 
@@ -425,10 +426,13 @@ function criarPainel(fonte) {
       // compartilhamento.
       streamPronto: previa,
       deviceId: camera ? dispositivo : null,
-      onStatus: (s) =>
+      onStatus: (s) => {
+        // Repete a cada mudança de resolução: não pode apagar um aviso de som.
+        if (el('status').classList.contains('aviso')) return;
         setStatus(
           `Codec: ${s.codec} · ${s.width}×${s.height} · captura ${s.direct ? 'direta' : 'via <video>'}`,
-        ),
+        );
+      },
       onStats: (s) => {
         el('viewers').textContent = s.viewers;
         el('fps').textContent = `${s.fps} fps`;
@@ -461,7 +465,15 @@ function criarPainel(fonte) {
       el('live').hidden = false;
       // A tela sempre pede som, e a caixa do seletor pode ter ficado desmarcada:
       // a saída fica à mão desde o início, em vez de só depois de um aviso.
-      if (!camera) $('somAba').hidden = false;
+      if (!camera) {
+        $('somAba').hidden = false;
+        if (soTemSomDeAba() && !broadcaster.temSom()) {
+          setStatus(
+            `Transmitindo sem som: no Linux o navegador só entrega o som de abas. Clique em "${$('somAba').textContent}" para escolher uma.`,
+            'aviso',
+          );
+        }
+      }
       chamar(null);
     } catch (err) {
       broadcaster = null;
@@ -558,6 +570,12 @@ $('somAba').addEventListener('click', async () => {
     if (err.name !== 'NotAllowedError') paineis.tela.setStatus(err.message, 'error');
   }
 });
+
+if (soTemSomDeAba()) {
+  $('tela-nota').textContent =
+    'No Linux, só uma aba do navegador leva som: escolha uma aba e marque "Compartilhar o áudio". Janela e tela inteira vão sem som, mas dá para somar o de uma aba depois.';
+  $('somAba').textContent = 'Som de uma aba';
+}
 
 espelharOpcoes();
 $('qualidade').addEventListener('change', (e) => mudarOpcao('bitrate', e.target.value));
