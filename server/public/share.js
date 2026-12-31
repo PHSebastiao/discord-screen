@@ -19,7 +19,7 @@ import {
   fonteIndisponivel,
   opcoesTela,
   soTemSomDeAba,
-} from '/shared/broadcaster.js?v=11';
+} from '/shared/broadcaster.js?v=12';
 
 const $ = (id) => document.getElementById(id);
 
@@ -42,9 +42,21 @@ const TITULO = document.title;
  */
 const GUARDADAS = 'opcoesTransmissao';
 
+// As opções de qualidade mudaram de valor. Quem tinha escolhido "Boa" escolheu a
+// palavra, não os 2,5 Mbps: a escolha guardada passa para o valor novo dela.
+const VALOR_NOVO = {
+  800000: 1_000_000,
+  1500000: 2_500_000,
+  2500000: 4_000_000,
+  5000000: 6_000_000,
+  8000000: 10_000_000,
+};
+
 function guardadas() {
   try {
-    return JSON.parse(localStorage.getItem(GUARDADAS) ?? '{}');
+    const lidas = JSON.parse(localStorage.getItem(GUARDADAS) ?? '{}');
+    if (lidas.v !== 2) lidas.bitrate = VALOR_NOVO[lidas.bitrate];
+    return lidas;
   } catch {
     return {};
   }
@@ -53,13 +65,13 @@ function guardadas() {
 const salvas = guardadas();
 const opcoes = {
   // A URL vence o que está guardado: ela carrega a intenção desta abertura.
-  bitrate: Number(query.get('q')) || Number(salvas.bitrate) || 2_500_000,
+  bitrate: Number(query.get('q')) || Number(salvas.bitrate) || 4_000_000,
   fps: Number(query.get('fps')) || Number(salvas.fps) || 30,
 };
 
 function guardar() {
   try {
-    localStorage.setItem(GUARDADAS, JSON.stringify(opcoes));
+    localStorage.setItem(GUARDADAS, JSON.stringify({ ...opcoes, v: 2 }));
   } catch {
     /* navegação privada: vale só para esta sessão */
   }

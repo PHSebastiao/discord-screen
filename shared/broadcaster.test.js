@@ -1545,3 +1545,76 @@ describe('sem MediaStreamTrackProcessor', () => {
     expect(document.querySelector('video')).toBeNull();
   });
 });
+
+describe('codec conforme quem assiste', () => {
+  const comGPU = (...prefixos) =>
+    VideoEncoderFalso.isConfigSupported.mockImplementation(async (config) => ({
+      supported:
+        config.codec.startsWith('avc1.') ||
+        (config.hardwareAcceleration === 'prefer-hardware' &&
+          prefixos.some((p) => config.codec.startsWith(p))),
+    }));
+
+  it('começa em H.264, porque ainda não sabe quem vai assistir', async () => {
+    comGPU('av01', 'hvc1');
+    const { encoder } = await noAr();
+
+    expect(encoder.configuracoes[0].codec).toBe(H264);
+  });
+
+  it('passa ao H.265 com a transmissão no ar, começando por um keyframe', async () => {
+    comGPU('hvc1');
+    const { ws, encoder, stream } = await noAr();
+    ws.receber({ type: 'codecs', lista: ['av1', 'hevc'] });
+    await respirar();
+
+    expect(encoder.configuracoes.at(-1).codec).toMatch(/^hvc1/);
+    processadorDe(stream.getVideoTracks()[0]).empurrar(quadro());
+    await respirar();
+    expect(encoder.codificados.at(-1).opcoes.keyFrame).toBe(true);
+  });
+
+  it('volta ao H.264 quando chega alguém que não toca os outros', async () => {
+    comGPU('av01');
+    const { ws, encoder } = await noAr();
+    ws.receber({ type: 'codecs', lista: ['av1'] });
+    await respirar();
+    ws.receber({ type: 'codecs', lista: [] });
+    await respirar();
+
+    expect(encoder.configuracoes.map((c) => c.codec.slice(0, 4))).toEqual(['avc1', 'av01', 'avc1']);
+  });
+
+  it('não usa codec novo por software: seria CPU tirada do jogo', async () => {
+    comGPU();
+    const { ws, encoder } = await noAr();
+    ws.receber({ type: 'codecs', lista: ['av1', 'hevc'] });
+    await respirar();
+
+    expect(encoder.configuracoes).toHaveLength(1);
+  });
+});
+
+describe('subida apertada', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('baixa o bitrate quando o socket enfileira, e o devolve quando ele esvazia', async () => {
+    const { b, ws, encoder } = await (async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      return noAr();
+    })();
+    const atual = () => encoder.configuracoes.at(-1).bitrate;
+
+    ws.bufferedAmount = 1_000_000;
+    vi.advanceTimersByTime(1000);
+    expect(atual()).toBe(1_750_000);
+
+    vi.advanceTimersByTime(20_000);
+    expect(atual()).toBe(600_000);
+
+    ws.bufferedAmount = 0;
+    vi.advanceTimersByTime(120_000);
+    expect(atual()).toBe(2_500_000);
+    b.stop();
+  });
+});

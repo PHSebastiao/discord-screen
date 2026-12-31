@@ -22,6 +22,8 @@ import {
   PRAZO_CONEXAO_MS,
   desvioDoPeer,
   resumoPeer,
+  preferirCodecs,
+  comPartida,
 } from './rtc.js';
 
 const STUN = 'stun:stun.l.google.com:19302';
@@ -384,5 +386,75 @@ describe('desvioDoPeer', () => {
         },
       }),
     ).toBeNull();
+  });
+});
+
+describe('preferirCodecs', () => {
+  const codecs = [
+    { mimeType: 'video/VP8' },
+    { mimeType: 'video/rtx' },
+    { mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=1;profile-level-id=42e01f' },
+    { mimeType: 'video/AV1' },
+    { mimeType: 'video/VP9', sdpFmtpLine: 'profile-id=0' },
+    { mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=1;profile-level-id=640033' },
+    { mimeType: 'video/H265' },
+  ];
+
+  async function ordem(hardware) {
+    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs }) });
+    vi.stubGlobal('navigator', {
+      mediaCapabilities: {
+        encodingInfo: async ({ video }) => ({
+          supported: true,
+          powerEfficient: hardware.some((h) => video.contentType.startsWith(h)),
+        }),
+      },
+    });
+    const transceiver = { setCodecPreferences: vi.fn() };
+    await preferirCodecs(transceiver, { width: 1920, height: 1080, fps: 30, bitrate: 4e6 });
+    return transceiver.setCodecPreferences.mock.calls[0][0];
+  }
+
+  it('põe na frente o que a placa codifica, e não descarta nada', async () => {
+    const lista = await ordem(['video/H264', 'video/H265']);
+
+    expect(lista[0].mimeType).toBe('video/H265');
+    expect(lista[1].sdpFmtpLine).toContain('640033');
+    expect(lista).toHaveLength(codecs.length);
+  });
+
+  it('sem hardware nenhum fica com VP9, e não com AV1 na CPU', async () => {
+    expect((await ordem([]))[0].mimeType).toBe('video/VP9');
+  });
+
+  it('segue calado em navegador sem o recurso', async () => {
+    await expect(preferirCodecs({}, {})).resolves.toBeUndefined();
+  });
+});
+
+describe('comPartida', () => {
+  const sdp = [
+    'v=0',
+    'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+    'a=fmtp:111 minptime=10',
+    'm=video 9 UDP/TLS/RTP/SAVPF 49 97',
+    'a=rtpmap:49 H265/90000',
+    'a=fmtp:49 profile-id=1',
+    '',
+  ].join('\r\n');
+
+  it('pede metade do alvo, só no codec de vídeo escolhido', () => {
+    const r = comPartida({ type: 'answer', sdp }, 4_000_000).sdp;
+
+    expect(r).toContain('a=fmtp:49 profile-id=1;x-google-start-bitrate=2000\r\n');
+    expect(r).toContain('a=fmtp:111 minptime=10\r\n');
+  });
+
+  it('cria a linha quando o codec não tem parâmetros', () => {
+    const vp8 = sdp.replace('a=fmtp:49 profile-id=1\r\n', '');
+
+    expect(comPartida({ type: 'answer', sdp: vp8 }, 4_000_000).sdp).toContain(
+      'a=rtpmap:49 H265/90000\r\na=fmtp:49 x-google-start-bitrate=2000\r\n',
+    );
   });
 });

@@ -29,10 +29,15 @@ import { createRelogio } from './relogio.js';
  */
 const FILA_MAX = 24;
 
-export function createPlayer(canvas, { onError, onTamanho, relogio = createRelogio() } = {}) {
+export function createPlayer(
+  canvas,
+  { onError, onFalha, onTamanho, relogio = createRelogio() } = {},
+) {
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 
   let decoder = null;
+  // A última config, para refazer o decodificador que morreu.
+  let ultima = null;
   let needKeyframe = true;
   let lastLagMs = 0;
   let framesDrawn = 0;
@@ -54,16 +59,23 @@ export function createPlayer(canvas, { onError, onTamanho, relogio = createRelog
     }
 
     const config = deserialize(rawConfig);
+    ultima = rawConfig;
 
-    decoder = new VideoDecoder({
+    const este = new VideoDecoder({
       output: draw,
       error: (err) => {
-        // Erro de decodificação normalmente é fluxo fora de sincronia:
-        // pedir um keyframe recupera sem derrubar a sessão.
         console.warn('[decoder]', err.message);
         needKeyframe = true;
+        // Trocado por outro no meio tempo: o erro é passado.
+        if (decoder !== este) return;
+        // O navegador fecha o decodificador que errou, e fechado ele não volta:
+        // sem refazê-lo a tela ficava parada até a pessoa sair e entrar. O aviso
+        // traz um keyframe, e um codec mais simples se o problema for ele.
+        start(ultima);
+        onFalha?.();
       },
     });
+    decoder = este;
 
     try {
       decoder.configure(config);

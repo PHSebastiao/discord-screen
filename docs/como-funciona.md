@@ -125,7 +125,7 @@ máquina; entre máquinas diferentes, aproximado.
 
 Controle vai em JSON: `start`, `config`, `audio-config`, `stop`, `rtc`
 (transmissor → servidor); `state`, `stream-start`, `config`, `audio-config`,
-`stream-stop`, `need-keyframe`, `rtc-want`, `rtc`, `rtc-bye`, `chunks`,
+`stream-stop`, `need-keyframe`, `codecs`, `rtc-want`, `rtc`, `rtc-bye`, `chunks`,
 `error` (servidor → clientes); `watch`, `unwatch`, `rtc`, `rtc-ativo`
 (espectador → servidor).
 
@@ -179,8 +179,15 @@ banda, e por isso é escolha de quem hospeda, não padrão.
   sem isso a aba trava em segundos.
 - **Descartar quadro quando a fila do codificador passa de 2.** Fila vira
   atraso permanente. Melhor perder um quadro do que carregar o atraso.
-- **`track.contentHint = 'text'`.** Avisa que é tela, não vídeo — mantém texto
-  nítido em vez de suavizar bordas.
+- **`track.contentHint = 'motion'`, também na tela.** Com `'text'` o WebRTC segura
+  a nitidez jogando quadros fora, e um jogo a 30 fps chegava a 5. O texto não perde:
+  a resolução é travada pelo `degradationPreference`.
+- **Codec pela placa de vídeo.** AV1 ou H.265 quando a GPU de quem transmite os
+  codifica e todos que assistem os tocam (o `watch` leva a lista, o servidor manda
+  a interseção em `codecs`); senão, H.264. Na conexão direta a escolha é por
+  espectador, pela ordem da oferta. Sem isso o Chrome usa VP8 na CPU.
+- **Bitrate do relay acompanha a subida.** Se o socket enfileira meio segundo de
+  vídeo, o encoder baixa a taxa; vazio por 5 s, sobe de volta.
 - **Backpressure no relay.** Se o socket de alguém acumula mais de 2 MB, o
   servidor descarta quadros para essa pessoa em vez de enfileirar. Sem isso, um
   espectador com internet ruim derruba o processo por consumo de memória.

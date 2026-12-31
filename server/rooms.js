@@ -786,6 +786,7 @@ export function stopStream(room, entry) {
     v.__rtc?.delete(entry.slot);
   }
   entry.chunksLigados = undefined;
+  entry.codecs = undefined;
   toViewers(room, { type: 'stream-stop', slot: entry.slot });
 }
 
@@ -801,15 +802,48 @@ export function detachBroadcaster(room, ws) {
 
 // --------------------------------------------------------------- espectador
 
-export function watch(room, ws, slot) {
+// Os codecs que uma transmissão pode usar além do H.264, que todos tocam.
+const CODECS_EXTRAS = ['av1', 'hevc'];
+
+/**
+ * Diz ao transmissor o que todos os que assistem sabem decodificar.
+ *
+ * O relay codifica uma vez para a sala inteira, então vale a interseção: um só
+ * aparelho sem AV1 e a transmissão volta ao H.264 para todos. Quem não informou
+ * nada — um cliente em cache, de antes disto — conta como quem não tem nenhum.
+ */
+function atualizarCodecs(room, entry) {
+  const quem = [...room.viewers].filter((v) => v.__watching?.has(entry.slot));
+  // Sem plateia não há o que decidir, e trocar agora só faria trocar de volta.
+  if (!quem.length) return;
+
+  const lista = CODECS_EXTRAS.filter((c) => quem.every((v) => v.__codecs?.includes(c)));
+  const chave = lista.join();
+  if ((entry.codecs ?? '') === chave) return;
+  entry.codecs = chave;
+  sendJson(entry.ws, { type: 'codecs', lista });
+}
+
+export function watch(room, ws, slot, codecs) {
   const entry = room.slots.get(slot);
   if (!entry || !entry.streaming) return;
   // Repetir o pedido não muda nada, mas custaria um broadcast de estado para a
   // sala inteira — um cliente em laço faria o servidor inundar todo mundo.
-  if (ws.__watching.has(slot)) return;
+  if (ws.__watching.has(slot)) {
+    // Menos este: o decodificador dele falhou, e ele retira o que tinha dito.
+    if (Array.isArray(codecs) && !codecs.length) {
+      ws.__codecs = [];
+      atualizarCodecs(room, entry);
+      requestKeyframe(entry);
+    }
+    return;
+  }
 
+  ws.__codecs = Array.isArray(codecs) ? CODECS_EXTRAS.filter((c) => codecs.includes(c)) : [];
   ws.__watching.add(slot);
   ws.__primed.delete(slot);
+  // Antes do pedido de keyframe: assim ele já sai no codec certo.
+  atualizarCodecs(room, entry);
 
   if (entry.config) sendJson(ws, { type: 'config', slot, config: entry.config });
   if (entry.audioConfig) {
@@ -893,6 +927,7 @@ function encerrarPeer(room, ws, slot) {
   ws.__rtc?.delete(slot);
   if (!entry) return;
   sendJson(entry.ws, { type: 'rtc-bye', peer: ws.__peerId });
+  atualizarCodecs(room, entry);
   atualizarChunks(room, entry);
 }
 

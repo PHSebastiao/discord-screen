@@ -993,3 +993,35 @@ describe('WebRTC', () => {
     expect(viewer.__rtc.has(entry.slot)).toBe(false);
   });
 });
+
+describe('codecs que a sala inteira toca', () => {
+  const codecs = (ws) => ws.mensagens().filter((m) => m.type === 'codecs');
+
+  it('avisa a interseção, e volta atrás quando chega quem não toca', () => {
+    const { room, viewer, ws, entry } = comTransmissao({ assistindo: false });
+    R.watch(room, viewer, entry.slot, ['av1', 'hevc', 'inventado']);
+    expect(codecs(ws).at(-1).lista).toEqual(['av1', 'hevc']);
+
+    const antigo = socket();
+    R.attachViewer(room, antigo, pessoa('antigo'));
+    R.watch(room, antigo, entry.slot);
+    expect(codecs(ws).at(-1).lista).toEqual([]);
+
+    // Saiu o que limitava: a sala volta ao melhor.
+    R.detachViewer(room, antigo);
+    expect(codecs(ws).at(-1).lista).toEqual(['av1', 'hevc']);
+  });
+
+  it('não incomoda o transmissor quando nada muda', () => {
+    const { ws } = comTransmissao();
+    expect(codecs(ws)).toHaveLength(0);
+  });
+
+  it('retira os codecs de quem falhou ao decodificar', () => {
+    const { room, viewer, ws, entry } = comTransmissao({ assistindo: false });
+    R.watch(room, viewer, entry.slot, ['hevc']);
+    R.watch(room, viewer, entry.slot, []);
+
+    expect(codecs(ws).at(-1).lista).toEqual([]);
+  });
+});

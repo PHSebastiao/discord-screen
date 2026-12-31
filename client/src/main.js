@@ -183,11 +183,43 @@ function medidaDe(s) {
   return { w: s.canvas.width, h: s.canvas.height };
 }
 
+/**
+ * O que este aparelho decodifica além do H.264.
+ *
+ * AV1 e H.265 rendem bem mais imagem no mesmo bitrate, mas nem todo aparelho os
+ * toca. O servidor junta a resposta de todos e diz a quem transmite o que pode
+ * usar. Vazia até a consulta voltar: pedir de menos só custa qualidade.
+ */
+let codecsQueToco = [];
+(async () => {
+  const sabe = async (codec) => {
+    try {
+      const cfg = { codec, codedWidth: 1920, codedHeight: 1080, optimizeForLatency: true };
+      return (await VideoDecoder.isConfigSupported(cfg)).supported;
+    } catch {
+      return false;
+    }
+  };
+  const [av1, hevc] = await Promise.all([sabe('av01.0.09M.08'), sabe('hvc1.1.6.L123.B0')]);
+  codecsQueToco = [av1 && 'av1', hevc && 'hevc'].filter(Boolean);
+})();
+
+/**
+ * O decodificador disse que sabia e não soube. Acontece com driver de vídeo.
+ *
+ * Repetir o pedido com a lista vazia devolve a transmissão ao H.264. Vale até
+ * recarregar a página: quem falhou uma vez falharia de novo.
+ */
+function desistirDosCodecs(slot) {
+  codecsQueToco = [];
+  if (watching.has(slot)) ws?.send(JSON.stringify({ type: 'watch', slot, codecs: [] }));
+}
+
 function watchSlot(slot) {
   const info = available.get(slot);
   if (!info) return;
   watching.add(slot);
-  ws?.send(JSON.stringify({ type: 'watch', slot }));
+  ws?.send(JSON.stringify({ type: 'watch', slot, codecs: codecsQueToco }));
   // O config pode já ter chegado; se não, ele chega logo e dispara o start.
   if (info.config) {
     openStream(slot, info.userId);
@@ -943,6 +975,7 @@ function openStream(slot, userId) {
     player: createPlayer(canvas, {
       relogio,
       onError: (m) => toast(m, true),
+      onFalha: () => desistirDosCodecs(slot),
       onTamanho: () => {
         s.started = true;
         renderGrid();
@@ -2079,37 +2112,14 @@ function abaAberta() {
 }
 
 /**
- * As opções da próxima transmissão, editadas pela engrenagem.
+ * Qualidade de quem transmite aqui de dentro.
  *
- * Ficam no localStorage porque são preferência de quem transmite, não estado da
- * sala: quem escolheu 5 Mb/s uma vez não quer reescolher a cada abertura. E
- * ficam aqui, e não num modal que aparece antes de cada início, porque decidir
- * qualidade toda vez que se quer mostrar a tela é atrito no caminho curto.
+ * Só daqui: a página de captura tem o próprio controle, e guarda a escolha. Esta
+ * tela já mandou a dela junto do pedido — sempre o padrão, porque a engrenagem
+ * que a editava saiu —, e quem escolhia "Alta" na aba voltava para o padrão a
+ * cada transmissão, sem aviso.
  */
-const AJUSTES_PADRAO = { bitrate: 2500000, fps: 30 };
-
-let ajustes = (() => {
-  try {
-    return { ...AJUSTES_PADRAO, ...JSON.parse(read('ajustes') ?? '{}') };
-  } catch {
-    return { ...AJUSTES_PADRAO };
-  }
-})();
-
-/**
- * As opções no formato que a página de captura lê da URL.
- *
- * O som não vem aqui: a tela sempre o pede e a câmera nunca, então quem decide
- * é a caixa "Compartilhar o áudio" do seletor do navegador — que já é uma
- * escolha. Repetir a pergunta aqui só criava um jeito de a captura ir muda sem
- * querer, e a câmera não leva o microfone porque a voz já anda pela call.
- */
-function opcoesDaFonte() {
-  return {
-    q: String(ajustes.bitrate),
-    fps: String(ajustes.fps),
-  };
-}
+const AJUSTES = { bitrate: 4_000_000, fps: 30 };
 
 /**
  * Liga uma fonte pelo caminho mais curto que existir para ela.
@@ -2163,9 +2173,8 @@ function trazerAba(fonte) {
   }
 
   aba.focus();
-  // A URL não mudou, então o pedido tem de ir por fora dela. As opções vão
-  // junto: a aba pode estar aberta desde antes da última mexida na engrenagem.
-  ws?.send(JSON.stringify({ type: 'start-broadcast', fonte, opcoes: opcoesDaFonte() }));
+  // A URL não mudou, então o pedido tem de ir por fora dela.
+  ws?.send(JSON.stringify({ type: 'start-broadcast', fonte }));
 }
 
 async function abrirCaptura(fonte) {
@@ -2181,9 +2190,6 @@ async function abrirCaptura(fonte) {
 /** O endereço da página de captura, já com as opções e a fonte pedida. */
 function urlDaCaptura(fonte) {
   const url = new URL(roomTokens.shareUrl);
-  for (const [chave, valor] of Object.entries(opcoesDaFonte())) {
-    url.searchParams.set(chave, valor);
-  }
   url.searchParams.set('fonte', fonte);
   return url;
 }
@@ -2362,8 +2368,8 @@ async function broadcastFromHere() {
   const b = createBroadcaster({
     wsUrl: `${proto}://${location.host}${P}/ws?t=${encodeURIComponent(shareToken)}`,
     apiBase: P,
-    bitrate: ajustes.bitrate,
-    fps: ajustes.fps,
+    bitrate: AJUSTES.bitrate,
+    fps: AJUSTES.fps,
     audio: true,
     onAviso: (m) => toast(m, true),
     onEnd: () => {

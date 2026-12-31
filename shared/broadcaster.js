@@ -1,4 +1,12 @@
-import { iceServers, criarPeer, ajustarEnvio, suportaWebRTC, MORTO } from './rtc.js';
+import {
+  iceServers,
+  criarPeer,
+  ajustarEnvio,
+  preferirCodecs,
+  comPartida,
+  suportaWebRTC,
+  MORTO,
+} from './rtc.js';
 
 /**
  * Pipeline de transmissão: captura → codifica → envia.
@@ -77,13 +85,28 @@ function comNivel(codec, nivel) {
  * saída para quem não tem H.264 nenhum. `annexb` vem antes de cada perfil
  * porque dispensa o blob `description`, e o avcC é aceito onde annexb não é.
  */
-function candidatos(width, height, fps) {
+/**
+ * Codecs que rendem mais imagem no mesmo bitrate, só quando a GPU os codifica.
+ *
+ * Medido em cena de jogo a 2,5 Mbps, o AV1 entrega o que o H.264 só alcança a 4.
+ * Nível 4.1 nos dois: é o que cobre 1080p60, o teto do `fitWithin`.
+ */
+const MODERNOS = [
+  { familia: 'av1', codec: 'av01.0.09M.08' },
+  { familia: 'hevc', codec: 'hvc1.1.6.L123.B0', hevc: { format: 'annexb' } },
+];
+
+function candidatos(width, height, fps, aceitos) {
   const nivel = nivelH264(width, height, fps).toString(16).padStart(2, '0');
   const h264 = PERFIS_H264.flatMap((perfil) => {
     const codec = `avc1.${perfil}${nivel}`;
     return [{ codec, avc: { format: 'annexb' } }, { codec }];
   });
-  return [...h264, { codec: 'vp8' }, { codec: 'vp09.00.10.08' }];
+  const modernos = MODERNOS.filter((m) => aceitos.has(m.familia)).map(({ familia: _, ...cfg }) => ({
+    ...cfg,
+    hardwareAcceleration: 'prefer-hardware',
+  }));
+  return [...modernos, ...h264, { codec: 'vp8' }, { codec: 'vp09.00.10.08' }];
 }
 
 /**
@@ -109,8 +132,21 @@ const TOLERANCIA_GRADE = 0.5;
  */
 const GRADE_PERDIDA = 4;
 
-// Keyframe periódico: seguro barato para quem reconecta fora do fluxo normal.
-const KEYFRAME_EVERY_MS = 3000;
+// Keyframe periódico: seguro para quem reconecta fora do fluxo normal. Quem entra
+// ou se perde pede o seu (need-keyframe), então ele não precisa ser frequente — e
+// cada um custa uma piscada: com o bitrate no teto, o quadro inteiro sai borrado.
+const KEYFRAME_EVERY_MS = 10_000;
+
+/**
+ * Subida apertada: quanto o socket pode acumular, em segundos de transmissão.
+ *
+ * WebSocket não avisa que a rede não dá conta, só enfileira — e fila é atraso que
+ * não volta. Meio segundo acumulado baixa a qualidade; vazio por um tempo, sobe.
+ */
+const FILA_ALTA_S = 0.5;
+const FILA_VAZIA_S = 0.1;
+const SEGUNDOS_PARA_SUBIR = 5;
+const PISO_DE_BITRATE = 600_000;
 
 // Tipos do primeiro byte útil de cada pacote. O áudio anda pelo mesmo socket e
 // pelo mesmo cabeçalho do vídeo: um canal só, um formato só, e o servidor
@@ -288,6 +324,13 @@ export function createBroadcaster({
   // montar o decodificador: o servidor guarda o config, mas só depois de vê-lo.
   let configEnviada = false;
 
+  // O que todo mundo que assiste pelo relay sabe decodificar além do básico. Só o
+  // servidor sabe quem são; calado, vale o H.264, que toca em qualquer lugar.
+  let codecsAceitos = new Set();
+  // Fração do bitrate escolhido que a subida está aguentando.
+  let folga = 1;
+  let segundosLivres = 0;
+
   let running = false;
   let mySlot = 0;
   let wantKeyframe = true;
@@ -315,9 +358,7 @@ export function createBroadcaster({
     stream = streamPronto ?? (fonte === 'camera' ? await capturarCamera() : await capturarTela());
 
     const track = stream.getVideoTracks()[0];
-    // Tela é texto e interface, onde suavizar borra o que importa. Câmera é
-    // vídeo natural, e aí suavizar é justamente o certo.
-    track.contentHint = fonte === 'camera' ? 'motion' : 'text';
+    marcarConteudo(track);
     track.addEventListener('ended', () =>
       stop(
         fonte === 'camera'
@@ -352,12 +393,7 @@ export function createBroadcaster({
     srcH = 0;
     startedAt = Date.now();
 
-    onStatus?.({
-      codec: config.codec,
-      width: config.width,
-      height: config.height,
-      direct: Boolean(window.MediaStreamTrackProcessor),
-    });
+    avisarStatus();
 
     statsTimer = setInterval(() => {
       onStats?.({
@@ -373,6 +409,7 @@ export function createBroadcaster({
       bytes = 0;
       frames = 0;
       framesEntrada = 0;
+      acompanharSubida();
     }, 1000);
 
     pump(track);
@@ -385,6 +422,77 @@ export function createBroadcaster({
     }
 
     return stream;
+  }
+
+  /**
+   * Movimento, nas duas fontes.
+   *
+   * A tela já foi 'text', e era metade da imagem ruim: com essa dica o WebRTC
+   * segura a nitidez jogando quadros fora, e um jogo a 30 fps chegava a 5 em
+   * H.264. O texto não paga por isso, porque a resolução está travada pelo
+   * `maintain-resolution` e tela parada tem bitrate de sobra.
+   */
+  function marcarConteudo(track) {
+    track.contentHint = 'motion';
+  }
+
+  /** Baixa o bitrate do relay quando a subida enfileira, e o devolve depois. */
+  function acompanharSubida() {
+    if (encoder?.state !== 'configured') return;
+    const fila = ((ws?.bufferedAmount ?? 0) * 8) / (bitrate * folga);
+
+    let nova = folga;
+    if (fila > FILA_ALTA_S) {
+      nova = Math.max(Math.min(1, PISO_DE_BITRATE / bitrate), folga * 0.7);
+      segundosLivres = 0;
+    } else if (fila > FILA_VAZIA_S) segundosLivres = 0;
+    else if (folga < 1 && ++segundosLivres >= SEGUNDOS_PARA_SUBIR) {
+      nova = Math.min(1, folga * 1.15);
+      segundosLivres = 0;
+    }
+    if (nova === folga) return;
+
+    folga = nova;
+    config = { ...config, bitrate: Math.round(bitrate * folga) };
+    encoder.configure(config);
+  }
+
+  /**
+   * Muda de codec com a transmissão no ar, quando muda quem assiste.
+   *
+   * O decoderConfig novo sai junto do primeiro quadro, e quem assiste já refaz o
+   * decodificador quando ele chega — o mesmo caminho da troca de resolução.
+   */
+  async function trocarCodec(lista) {
+    codecsAceitos = new Set(Array.isArray(lista) ? lista : []);
+    if (!config) return;
+
+    const nova = await pickConfig(config.width, config.height);
+    if (!nova || encoder?.state !== 'configured' || nova.codec === config.codec) return;
+    // A janela pode ter mudado de tamanho enquanto a consulta vinha.
+    if (nova.width !== config.width || nova.height !== config.height) {
+      return trocarCodec(lista);
+    }
+
+    const anterior = config;
+    try {
+      encoder.configure(nova);
+      config = nova;
+    } catch (err) {
+      console.warn('[encoder] codec recusado, mantendo o anterior:', err.message);
+      encoder.configure(anterior);
+    }
+    wantKeyframe = true;
+    avisarStatus();
+  }
+
+  function avisarStatus() {
+    onStatus?.({
+      codec: config.codec,
+      width: config.width,
+      height: config.height,
+      direct: Boolean(window.MediaStreamTrackProcessor),
+    });
   }
 
   function capturarTela() {
@@ -761,10 +869,16 @@ export function createBroadcaster({
     // troca de cena ele estoura o alvo com folga, e a rajada é justamente o que
     // entope o relay. Constante troca qualidade em cena difícil por um teto que
     // se cumpre.
-    for (const candidate of candidatos(width, height, fps)) {
+    for (const candidate of candidatos(width, height, fps, codecsAceitos)) {
       for (const realtime of [true, false]) {
         for (const constante of [true, false]) {
-          const cfg = { ...candidate, width, height, bitrate, framerate: fps };
+          const cfg = {
+            ...candidate,
+            width,
+            height,
+            bitrate: Math.round(bitrate * folga),
+            framerate: fps,
+          };
           if (realtime) cfg.latencyMode = 'realtime';
           if (constante) cfg.bitrateMode = 'constant';
           try {
@@ -988,12 +1102,7 @@ export function createBroadcaster({
         return;
       }
       wantKeyframe = true;
-      onStatus?.({
-        codec: config.codec,
-        width: config.width,
-        height: config.height,
-        direct: Boolean(window.MediaStreamTrackProcessor),
-      });
+      avisarStatus();
     }
 
     // fitWithin preserva a proporção, então reduzir não corta nada.
@@ -1085,6 +1194,7 @@ export function createBroadcaster({
         else if (msg.type === 'state') viewers = msg.viewers;
         // Alguém entrou na sala e precisa de um ponto de partida.
         else if (msg.type === 'need-keyframe') wantKeyframe = true;
+        else if (msg.type === 'codecs') trocarCodec(msg.lista);
         else if (msg.type === 'rtc-want') abrirPeer(msg.peer);
         else if (msg.type === 'rtc') receberRtc(msg.peer, msg.payload);
         else if (msg.type === 'rtc-bye') fecharPeer(msg.peer);
@@ -1150,6 +1260,11 @@ export function createBroadcaster({
       peers.set(peerId, pc);
 
       for (const track of stream.getVideoTracks()) pc.addTrack(track, stream);
+      const alvo = { width: config.width, height: config.height, fps, bitrate };
+      await preferirCodecs(pc.getTransceivers?.()[0], alvo);
+      // A consulta acima também demora: a pessoa pode ter saído nesse meio tempo.
+      if (!running || peers.get(peerId) !== pc) return;
+
       // O lugar do som vai na oferta mesmo sem som: ligá-lo no meio vira um
       // replaceTrack, em vez de uma renegociação com cada espectador.
       if (audio) {
@@ -1179,7 +1294,7 @@ export function createBroadcaster({
 
     try {
       if (payload.kind === 'answer' && payload.sdp) {
-        await pc.setRemoteDescription(payload.sdp);
+        await pc.setRemoteDescription(comPartida(payload.sdp, bitrate));
       } else if (payload.kind === 'ice' && payload.candidate) {
         await pc.addIceCandidate(payload.candidate);
       }
@@ -1242,7 +1357,7 @@ export function createBroadcaster({
 
     stream = fresh;
     const track = fresh.getVideoTracks()[0];
-    track.contentHint = 'text';
+    marcarConteudo(track);
     track.addEventListener('ended', () => stop('Você parou o compartilhamento pelo navegador.'));
 
     // Encerra o loop anterior antes de abrir outro, senão os dois disputam o
@@ -1277,7 +1392,12 @@ export function createBroadcaster({
 
   /** Ajusta qualidade e taxa de quadros com a transmissão no ar. */
   function setQuality({ bitrate: nextBitrate, fps: nextFps } = {}) {
-    if (nextBitrate) bitrate = nextBitrate;
+    if (nextBitrate) {
+      bitrate = nextBitrate;
+      // Escolha nova, medida nova: a subida que não aguentava 8 pode aguentar 4.
+      folga = 1;
+      segundosLivres = 0;
+    }
     // Taxa nova, grade nova: o freio do encodeFrame mede contra a taxa atual, e
     // subir de 15 para 60 fps precisa valer já no próximo quadro.
     if (nextFps && nextFps !== fps) {

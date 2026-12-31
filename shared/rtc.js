@@ -84,6 +84,98 @@ export function criarPeer({ ice, onIce, onEstado, onTrack }) {
 }
 
 /**
+ * O que codifica melhor, do melhor ao pior, com o nome que cada um tem no SDP.
+ *
+ * Sem dizer nada, o Chrome oferece VP8 primeiro — e VP8 em 1080p roda na CPU de
+ * todo mundo. Medido em cena de jogo, a 2,5 Mbps: 15 quadros por segundo dos 30
+ * pedidos, e uma imagem em blocos. H.265 pela GPU entrega os 30.
+ */
+const CODECS_RTC = [
+  { mime: 'video/AV1' },
+  { mime: 'video/H265' },
+  // Só o perfil High tem encoder por hardware garantido; o Baseline cai no
+  // OpenH264, que é o pior da lista.
+  {
+    mime: 'video/H264',
+    fmtp: 'profile-level-id=64',
+    tipo: 'video/H264;profile-level-id=640033;packetization-mode=1',
+  },
+];
+
+/**
+ * Põe na frente da oferta o que esta máquina codifica por hardware.
+ *
+ * Só hardware: AV1 por software bate todos eles na imagem e gasta 20 ms de CPU
+ * por quadro, que é CPU tirada do jogo que está sendo transmitido. Sem hardware
+ * nenhum, VP9 — mesmo custo do VP8, imagem melhor e quase o dobro dos quadros.
+ *
+ * É ordem, não exigência: quem assiste responde com o primeiro da lista que
+ * souber decodificar, e por isso nada é removido.
+ */
+export async function preferirCodecs(transceiver, { width, height, fps, bitrate } = {}) {
+  const todos = globalThis.RTCRtpSender?.getCapabilities?.('video')?.codecs;
+  if (!todos?.length || !transceiver?.setCodecPreferences) return;
+
+  const porHardware = async ({ mime, tipo }) => {
+    try {
+      const info = await navigator.mediaCapabilities.encodingInfo({
+        type: 'webrtc',
+        video: { contentType: tipo ?? mime, width, height, framerate: fps, bitrate },
+      });
+      return info.supported && info.powerEfficient;
+    } catch {
+      return false;
+    }
+  };
+
+  const bons = [];
+  for (const c of CODECS_RTC) if (await porHardware(c)) bons.push(c);
+  bons.push({ mime: 'video/VP9', fmtp: 'profile-id=0' });
+
+  const posto = (codec) => {
+    const i = bons.findIndex(
+      (b) =>
+        b.mime.toLowerCase() === codec.mimeType.toLowerCase() &&
+        (!b.fmtp || (codec.sdpFmtpLine ?? '').includes(b.fmtp)),
+    );
+    return i < 0 ? bons.length : i;
+  };
+
+  try {
+    // O sort é estável: quem não está na lista mantém a ordem do navegador.
+    transceiver.setCodecPreferences([...todos].sort((a, b) => posto(a) - posto(b)));
+  } catch (err) {
+    console.warn('[rtc] ordem de codecs recusada:', err.message);
+  }
+}
+
+/**
+ * Pede ao estimador de banda que comece perto do alvo.
+ *
+ * O WebRTC parte de 300 kbps e sobe tateando: são segundos de imagem borrada a
+ * cada pessoa que entra. É só o ponto de partida — se a rede não der, ele desce
+ * como sempre. Meio alvo, para uma conexão apertada não começar por um engasgo.
+ */
+export function comPartida(sdp, bitrate) {
+  if (!sdp?.sdp || !bitrate) return sdp;
+  const kbps = Math.round(bitrate / 2000);
+  // Só nas linhas do vídeo: no Opus o parâmetro não quer dizer nada.
+  const partes = sdp.sdp.split(/(?=^m=)/m).map((secao) => {
+    if (!secao.startsWith('m=video')) return secao;
+    const pt = /^m=video \S+ \S+ (\d+)/.exec(secao)?.[1];
+    if (!pt) return secao;
+    const extra = `x-google-start-bitrate=${kbps}`;
+    const linha = new RegExp(`^(a=fmtp:${pt} [^\\r\\n]*)`, 'm');
+    if (linha.test(secao)) return secao.replace(linha, `$1;${extra}`);
+    return secao.replace(
+      new RegExp(`^(a=rtpmap:${pt} [^\\r\\n]*)(\\r?\\n)`, 'm'),
+      `$1$2a=fmtp:${pt} ${extra}$2`,
+    );
+  });
+  return { type: sdp.type, sdp: partes.join('') };
+}
+
+/**
  * Ajusta como o encoder do WebRTC deve ceder quando a banda não dá.
  *
  * `maintain-resolution` para tela porque texto ilegível é pior que texto que

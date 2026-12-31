@@ -1070,7 +1070,7 @@ function handleViewer(ws, room, auth) {
     }
 
     if (msg.type === 'watch' && Number.isInteger(msg.slot)) {
-      R.watch(room, ws, msg.slot);
+      R.watch(room, ws, msg.slot, msg.codecs);
       return;
     }
 
