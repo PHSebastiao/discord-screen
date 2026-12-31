@@ -1,12 +1,14 @@
 import { DiscordSDK } from '@discord/embedded-app-sdk';
 import { createPlayer } from './player.js';
 import { createAudio } from './audio.js';
+import { createRelogio } from './relogio.js';
 import { createBroadcaster } from '../../shared/broadcaster.js';
 import {
   iceServers,
   criarPeer,
   suportaWebRTC,
   resumoPeer,
+  desvioDoPeer,
   MORTO,
   PRAZO_CONEXAO_MS,
 } from '../../shared/rtc.js';
@@ -920,9 +922,13 @@ function openStream(slot, userId) {
   // aplicarVolume, logo abaixo, é quem devolve o volume de verdade.
   video.muted = true;
 
+  // Um relógio só para o som e a imagem: é o que os mantém juntos.
+  const relogio = createRelogio();
+
   const s = {
     userId,
     canvas,
+    relogio,
     video,
     // Conexão direta com quem transmite, quando existir. Null é o normal: ela
     // pode nunca fechar, e nesse caso tudo continua pelo relay.
@@ -935,6 +941,7 @@ function openStream(slot, userId) {
     // em vez de uma caixa preta que não se distingue de um travamento.
     started: false,
     player: createPlayer(canvas, {
+      relogio,
       onError: (m) => toast(m, true),
       onTamanho: () => {
         s.started = true;
@@ -946,6 +953,8 @@ function openStream(slot, userId) {
     // A config do som, presente enquanto a transmissão tiver um. O decodificador
     // acima só existe pelo relay; é esta que diz se há som para controlar.
     som: null,
+    foraDeSincronia: 0,
+    desvioRtc: null,
   };
 
   streams.set(slot, s);
@@ -965,7 +974,11 @@ function startAudio(slot, config) {
   }
 
   s.audio?.stop();
-  s.audio = createAudio({ onError: (m) => toast(m, true), volume: volumeEfetivo(s.userId) });
+  s.audio = createAudio({
+    onError: (m) => toast(m, true),
+    volume: volumeEfetivo(s.userId),
+    relogio: s.relogio,
+  });
   if (!s.audio.start(config)) {
     s.audio = null;
     return;
@@ -1005,7 +1018,7 @@ function endStream(slot) {
   if (streams.size === 0) {
     clearInterval(lagTimer);
     lagTimer = null;
-    for (const id of ['pLag', 'pFps', 'pRes']) $(id).textContent = '—';
+    for (const id of ['pLag', 'pFps', 'pRes', 'pSync']) $(id).textContent = '—';
   }
 
   renderGrid();
@@ -1135,6 +1148,8 @@ function desistirDoRtc(slot) {
     // keyframe junto com a religada, e é ele que traz a imagem de volta.
     s.started = false;
     const config = available.get(slot)?.config;
+    // O relógio parou de ser medido quando o relay parou.
+    s.relogio.zerar();
     if (config) s.player.start(config);
     // O decodificador de som foi desligado quando a direta assumiu.
     if (s.som) startAudio(slot, s.som);
@@ -1149,6 +1164,8 @@ function fecharPeer(s) {
   clearTimeout(s.prazoRtc);
   s.prazoRtc = null;
   s.viaRtc = false;
+  s.foraDeSincronia = 0;
+  s.desvioRtc = null;
   s.video.srcObject = null;
   s.video.muted = true;
   if (!s.pc) return;
@@ -1159,6 +1176,33 @@ function fecharPeer(s) {
   }
   s.pc = null;
 }
+
+/**
+ * Vigia a sincronia da conexão direta.
+ *
+ * Nela quem casa som e imagem é o navegador, e não há como corrigi-lo daqui. Se
+ * ele se perder e não voltar sozinho, o relay assume — lá o relógio é nosso.
+ * Exige várias medidas seguidas porque um engasgo passageiro não vale a troca.
+ */
+const RTC_DESVIO_MAX_MS = 150;
+const RTC_MEDIDAS_RUINS = 5;
+
+setInterval(async () => {
+  for (const [slot, s] of streams) {
+    if (!s.viaRtc || !s.pc) continue;
+    const pc = s.pc;
+    const desvio = await desvioDoPeer(pc);
+    // A conexão pode ter sido trocada enquanto a medida vinha.
+    if (streams.get(slot) !== s || s.pc !== pc || !s.viaRtc) continue;
+
+    s.desvioRtc = desvio;
+    if (desvio === null || Math.abs(desvio) <= RTC_DESVIO_MAX_MS) s.foraDeSincronia = 0;
+    else if (++s.foraDeSincronia >= RTC_MEDIDAS_RUINS) {
+      console.warn(`[rtc] som e imagem ${desvio} ms fora; voltando ao relay`);
+      desistirDoRtc(slot);
+    }
+  }
+}, 2000);
 
 function enviarRtc(slot, payload) {
   if (ws?.readyState !== WebSocket.OPEN) return;
@@ -1214,6 +1258,9 @@ function ensureStatsTimer() {
       const j = s.player.getJitter();
       $('pJitter').textContent = j === null ? '—' : `${j} ms`;
     }
+
+    const desvio = s.viaRtc ? s.desvioRtc : (s.audio?.getDesvio() ?? null);
+    $('pSync').textContent = desvio === null ? '—' : `${desvio} ms`;
 
     // Quatro estados diferentes que, sem isto, parecem todos "sem som".
     if (s.viaRtc) {

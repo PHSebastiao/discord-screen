@@ -148,3 +148,24 @@ export async function resumoPeer(pc) {
 
   return { rtt, relay };
 }
+
+/**
+ * Quanto o som está atrasado em relação à imagem, em ms. Negativo é adiantado.
+ *
+ * O navegador informa, para cada faixa, a hora de captura do que está saindo
+ * agora, as duas no relógio de quem transmite: a diferença é o descompasso.
+ * Null quando não dá para medir — sem som, ou navegador que não informa.
+ */
+export async function desvioDoPeer(pc) {
+  const saindo = {};
+  try {
+    for (const s of (await pc.getStats()).values()) {
+      if (s.type === 'inbound-rtp' && s.estimatedPlayoutTimestamp)
+        saindo[s.kind] = s.estimatedPlayoutTimestamp;
+    }
+  } catch {
+    return null;
+  }
+  if (!saindo.audio || !saindo.video) return null;
+  return Math.round(saindo.video - saindo.audio);
+}

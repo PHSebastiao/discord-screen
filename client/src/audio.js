@@ -2,10 +2,10 @@
  * Reprodução do áudio que vem junto com a tela.
  *
  * Cada pacote Opus chega, é decodificado e agendado no AudioContext logo depois
- * do anterior. Áudio não perdoa buraco: ao contrário do vídeo, onde um quadro
- * perdido passa despercebido, um intervalo sem amostra é um estalo audível.
- * Por isso existe um colchão — o som toca alguns milissegundos atrás do vivo,
- * e é essa folga que absorve o solavanco da rede.
+ * do anterior, porque um intervalo sem amostra é um estalo audível. Mas a hora
+ * certa de cada um quem diz é o relogio.js, o mesmo que rege a imagem: a cada
+ * pacote se mede a distância entre onde a emenda cairia e onde deveria cair, e
+ * se corrige — aos poucos se for pequena, com um corte se for grande.
  *
  * Sem AudioWorklet de propósito. Ele daria precisão por amostra, mas exige um
  * arquivo carregado por URL, e dentro do iframe da Activity toda URL passa pelo
@@ -15,22 +15,37 @@
  * ponytail: agendamento por AudioBufferSourceNode. Se aparecer estalo com rede
  * ruim, o passo seguinte é um AudioWorklet com ring buffer.
  */
+import { createRelogio } from './relogio.js';
 
-// Colchão contra o solavanco da rede. Abaixo disso qualquer atraso vira
-// silêncio audível; muito acima, o som descola visivelmente da imagem.
-const COLCHAO = 0.08;
+// Erro a partir do qual se corta em vez de corrigir aos poucos. É por volta
+// daqui que o descompasso entre boca e voz começa a ser percebido.
+const CORTE = 0.06;
 
-// Teto do atraso acumulado. Quando a fila passa disso, o som já não acompanha
-// a tela e continuar empilhando só piora — melhor um corte e voltar ao vivo.
-const ATRASO_MAXIMO = COLCHAO * 4;
+// Abaixo do corte o som acelera ou freia até 1%, que não se ouve como mudança
+// de tom. Começa em 20 ms e só para em 5: com um limiar único ele ficaria
+// ligando e desligando em cima do ruído do currentTime.
+const COMECA_A_CORRIGIR = 0.02;
+const PARA_DE_CORRIGIR = 0.005;
+const AJUSTE_DE_RITMO = 0.01;
 
-export function createAudio({ onError, volume = 1 } = {}) {
+// Teto para a latência que o aparelho de som declara; acima disso a imagem
+// teria que esperar mais do que a fila dela comporta.
+const SAIDA_MAXIMA = 0.25;
+
+export function createAudio({ onError, volume = 1, relogio = createRelogio() } = {}) {
   let ctx = null;
   let decoder = null;
   let ganho = null;
   let proximo = 0;
   let nivel = volume;
   let tocou = false;
+  // Hora de captura de cada pacote dentro do decodificador, em ordem. Ele pode
+  // devolver um timestamp próprio, contado em amostras, que ignora buracos.
+  let capturas = [];
+  // Fontes já entregues ao AudioContext: um corte precisa calar o que sobrou.
+  const agendadas = new Set();
+  let ritmo = 1;
+  let desvio = null;
 
   function start(config) {
     stop();
@@ -76,22 +91,34 @@ export function createAudio({ onError, volume = 1 } = {}) {
     if (!decoder || decoder.state !== 'configured') return;
 
     const view = new DataView(buffer);
+    const captura = relogio.receber('audio', view.getFloat64(2) / 1000, view.getFloat64(10));
+    const timestamp = Math.round(captura * 1000);
     try {
       decoder.decode(
         new EncodedAudioChunk({
           type: 'key', // Todo pacote Opus se decodifica sozinho.
-          timestamp: view.getFloat64(2),
+          timestamp,
           data: new Uint8Array(buffer, 18),
         }),
       );
+      capturas.push(timestamp);
     } catch (err) {
       console.warn('[audio decode]', err.message);
     }
   }
 
+  function capturaDe(timestamp) {
+    // Pacote que o decodificador engoliu deixaria a lista um passo atrás para
+    // sempre; quando o timestamp bate com um deles, os anteriores se perderam.
+    const i = capturas.findIndex((c) => Math.abs(c - timestamp) < 1000);
+    if (i > 0) capturas.splice(0, i);
+    return (capturas.shift() ?? timestamp) / 1000;
+  }
+
   function agendar(dados) {
     if (!ctx) return dados.close();
 
+    const captura = capturaDe(dados.timestamp);
     const canais = dados.numberOfChannels;
     const buffer = ctx.createBuffer(canais, dados.numberOfFrames, dados.sampleRate);
     for (let c = 0; c < canais; c++) {
@@ -100,19 +127,36 @@ export function createAudio({ onError, volume = 1 } = {}) {
     dados.close();
 
     const agora = ctx.currentTime;
+    const relogioLocal = performance.now();
+    const saida = Math.min(SAIDA_MAXIMA, ctx.outputLatency || 0);
 
-    // Fila secou (a rede engasgou): recomeça do presente. Agendar no passado
-    // não atrasa a reprodução — o navegador simplesmente descarta o trecho.
-    if (proximo < agora + 0.005) proximo = agora + COLCHAO;
-    // Fila cresceu demais: atraso acumulado não se recupera sozinho, e arrastar
-    // o som cada vez mais para trás da imagem é pior que um corte.
-    else if (proximo - agora > ATRASO_MAXIMO) proximo = agora + COLCHAO;
+    relogio.marcar('audio', captura, relogioLocal, saida * 1000);
+    // Onde este pacote precisa começar para sair do alto-falante junto com o
+    // quadro capturado no mesmo instante.
+    const alvo = agora + (relogio.quando(captura) - relogioLocal) / 1000 - saida;
+    const erro = proximo - alvo;
+
+    if (proximo < agora + 0.005 || Math.abs(erro) > CORTE) {
+      proximo = Math.max(alvo, agora + 0.005);
+      // Sem calar o que já estava agendado dali em diante, os dois trechos
+      // tocariam um por cima do outro.
+      for (const f of agendadas) f.stop(proximo);
+      ritmo = 1;
+    } else if (Math.abs(erro) > COMECA_A_CORRIGIR) {
+      ritmo = 1 + Math.sign(erro) * AJUSTE_DE_RITMO;
+    } else if (Math.abs(erro) < PARA_DE_CORRIGIR) {
+      ritmo = 1;
+    }
+    desvio = Math.round((proximo - alvo) * 1000);
 
     const fonte = ctx.createBufferSource();
     fonte.buffer = buffer;
+    fonte.playbackRate.value = ritmo;
     fonte.connect(ganho);
+    fonte.onended = () => agendadas.delete(fonte);
     fonte.start(proximo);
-    proximo += buffer.duration;
+    agendadas.add(fonte);
+    proximo += buffer.duration / ritmo;
     tocou = true;
 
     // O navegador pode ter criado o contexto suspenso; assistir foi um clique,
@@ -146,7 +190,11 @@ export function createAudio({ onError, volume = 1 } = {}) {
     ganho = null;
     proximo = 0;
     tocou = false;
+    capturas = [];
+    agendadas.clear();
+    ritmo = 1;
+    desvio = null;
   }
 
-  return { start, push, stop, setVolume, temSom: () => tocou };
+  return { start, push, stop, setVolume, temSom: () => tocou, getDesvio: () => desvio };
 }

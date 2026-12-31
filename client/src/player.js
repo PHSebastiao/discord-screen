@@ -14,49 +14,22 @@
  * proporção do vídeo passar a depender do formato do container e distorce a
  * imagem durante o redimensionamento.
  *
- * Os quadros NÃO são desenhados assim que chegam. Ver a nota em BUFFER_MS: sem
- * essa espera, a irregularidade da rede vira micro-travada mesmo quando não se
- * perde um quadro sequer.
+ * Os quadros NÃO são desenhados assim que chegam. Sem uma espera, a
+ * irregularidade da rede vira micro-travada mesmo quando não se perde um quadro
+ * sequer. Quem diz a hora de cada um é o relogio.js, o mesmo que rege o som.
  */
-
-/**
- * Quanto tempo cada quadro espera antes de aparecer.
- *
- * Este é o remédio para a travadinha que acontece com a transmissão inteira
- * chegando: os quadros são capturados a cada 33 ms cravados, mas chegam a cada
- * 28, 41, 30, 37… O caminho de rede não é regular — TCP entrega em rajada, o
- * relay reparte entre vários espectadores, e o agendador do sistema atrasa uns
- * milissegundos aqui e ali. Desenhando na chegada, essa irregularidade toda vai
- * direto para a tela, e é exatamente ela que se vê como solavanco.
- *
- * Localmente a irregularidade é quase zero, e por isso a mesma transmissão que
- * é lisa na própria máquina fica picada quando passa por um servidor de
- * verdade. Não é banda, não é CPU e não é quadro perdido — é ritmo.
- *
- * Segurar os quadros e reproduzi-los no ritmo em que foram capturados devolve o
- * ritmo. O preço é este atraso, pago uma vez só: 80 ms é mais que a
- * irregularidade típica de uma rede ruim e menos do que qualquer pessoa percebe
- * assistindo alguém jogar. Quem precisa de menos atraso do que isso está
- * conversando, não assistindo — e aí a conversa é por voz do Discord.
- */
-const BUFFER_MS = 80;
+import { createRelogio } from './relogio.js';
 
 /**
  * Teto da fila. Além disso a espera deixou de ser buffer e virou atraso.
  *
- * Acontece quando a origem manda mais rápido do que o combinado, ou quando o
- * relógio das duas máquinas anda em velocidades diferentes. Preferir descartar
- * é o mesmo princípio do encoder: atraso acumulado nunca mais sai sozinho.
+ * Acontece quando uma rajada chega de uma vez depois de um engasgo. Preferir
+ * descartar é o mesmo princípio do encoder: atraso acumulado não sai sozinho.
+ * A 60 fps são 400 ms, que é o bastante para esperar um fone Bluetooth.
  */
-const FILA_MAX = 12;
+const FILA_MAX = 24;
 
-/** De quanto em quanto tempo a espera é reavaliada, e sobre qual janela. */
-const AJUSTE_MS = 2000;
-
-/** Correção máxima por ajuste: acima disso a mudança de ritmo se vê. */
-const PASSO_MAX_MS = 15;
-
-export function createPlayer(canvas, { onError, onTamanho } = {}) {
+export function createPlayer(canvas, { onError, onTamanho, relogio = createRelogio() } = {}) {
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 
   let decoder = null;
@@ -65,21 +38,8 @@ export function createPlayer(canvas, { onError, onTamanho } = {}) {
   let framesDrawn = 0;
 
   // Quadros decodificados esperando a hora de aparecer, em ordem de exibição.
-  const fila = [];
-  // Instante local que corresponde ao timestamp zero da origem. É o que traduz
-  // "capturado em tal momento" para "desenhar em tal momento".
-  let base = null;
+  const fila = []; // { frame, captura }
   let rafId = null;
-  // Folga com que os quadros da janela atual chegaram: a menor delas é o que
-  // sobra de margem antes de um quadro perder a própria hora, e o intervalo
-  // entre a menor e a maior é a irregularidade que estamos combatendo.
-  let folgaMin = Infinity;
-  let folgaMax = -Infinity;
-  let janelaAte = 0;
-  let irregularidade = null;
-  // Último timestamp de captura visto. Serve para detectar a origem recomeçando:
-  // o tempo andando para trás invalida a referência.
-  let ultimoTs = -Infinity;
   // Quem espera precisa saber quando a espera acabou: entre pedir para assistir
   // e o primeiro quadro cabe um keyframe inteiro de atraso, e o canvas preto
   // desse intervalo é idêntico a um travamento.
@@ -127,7 +87,8 @@ export function createPlayer(canvas, { onError, onTamanho } = {}) {
     // Decoder frio só aceita keyframe; deltas antes disso viram erro.
     if (needKeyframe && !isKeyframe) return;
 
-    const timestamp = view.getFloat64(2);
+    // Daqui em diante o quadro carrega a hora da captura no relógio comum.
+    const captura = relogio.receber('video', view.getFloat64(2) / 1000, view.getFloat64(10));
     const sentAt = view.getFloat64(10);
     lastLagMs = Date.now() - sentAt;
 
@@ -135,7 +96,7 @@ export function createPlayer(canvas, { onError, onTamanho } = {}) {
       decoder.decode(
         new EncodedVideoChunk({
           type: isKeyframe ? 'key' : 'delta',
-          timestamp,
+          timestamp: Math.round(captura * 1000),
           data: new Uint8Array(buffer, 18),
         }),
       );
@@ -149,78 +110,38 @@ export function createPlayer(canvas, { onError, onTamanho } = {}) {
   /**
    * Um quadro decodificado entra na fila com a hora marcada para aparecer.
    *
-   * A hora vem do timestamp da captura, e não do relógio de chegada: é assim
-   * que o intervalo entre dois quadros na tela volta a ser o intervalo com que
-   * eles foram capturados, independente de como a rede os entregou.
+   * A hora vem da captura, e não da chegada: é assim que o intervalo entre dois
+   * quadros na tela volta a ser o intervalo com que eles foram capturados. Ela
+   * só é calculada na hora de desenhar, porque o som também move o relógio.
    */
   function draw(frame) {
     const agora = performance.now();
-    const tsMs = (frame.timestamp ?? 0) / 1000;
+    const captura = (frame.timestamp ?? 0) / 1000;
 
-    // Origem nova, ou timestamp que andou para trás (transmissão reiniciada):
-    // não há o que traduzir a partir da referência antiga.
-    if (base === null || tsMs < ultimoTs) reancorar(agora, tsMs);
-    ultimoTs = tsMs;
-
-    const exibirEm = base + tsMs;
-    const folga = exibirEm - agora;
-
-    // Chegou depois da própria hora — a rede engasgou e a referência ficou
-    // otimista demais. Reancorar aqui custa um solavanco só, contra um quadro
-    // atrasado a cada quadro se a referência ficasse como está.
-    if (folga < -BUFFER_MS) {
+    // Chegou depois da própria hora: a rede engasgou e o relógio já cedeu, para
+    // o som também. O que estava na fila é passado.
+    if (relogio.marcar('video', captura, agora)) {
       esvaziar();
-      reancorar(agora, tsMs);
       pintar(frame);
       return;
     }
 
-    medir(agora, folga);
+    fila.push({ frame, captura });
 
-    fila.push({ frame, tsMs, exibirEm });
+    // Com a janela escondida o requestAnimationFrame para, e estes venceram sem
+    // ninguém desenhar. Segurá-los esgota os quadros do decodificador, que então
+    // para também e volta atrasado, arrastando o som junto.
+    while (fila.length > 1 && relogio.quando(fila[1].captura) <= agora) fila.shift().frame.close();
 
-    // Fila estourada: o mais velho é o que menos importa, e segurá-lo é atraso.
-    while (fila.length > FILA_MAX) fila.shift().frame.close();
-
-    agendar();
-  }
-
-  /** Marca a referência de tempo a partir deste quadro. */
-  function reancorar(agora, tsMs) {
-    base = agora + BUFFER_MS - tsMs;
-    folgaMin = Infinity;
-    folgaMax = -Infinity;
-    janelaAte = agora + AJUSTE_MS;
-  }
-
-  /**
-   * Acompanha a folga e reajusta a espera de tempos em tempos.
-   *
-   * A referência de tempo envelhece: o relógio de quem transmite e o de quem
-   * assiste nunca andam exatamente na mesma velocidade, e o desvio empurra a
-   * fila para o vazio ou para o excesso. Corrigir pela MENOR folga da janela é
-   * o que mantém a margem justa — a menor folga é a que quase perdeu a hora, e
-   * é ela que decide se vai haver travada ou não.
-   */
-  function medir(agora, folga) {
-    if (folga < folgaMin) folgaMin = folga;
-    if (folga > folgaMax) folgaMax = folga;
-
-    if (agora < janelaAte) return;
-
-    // A distância entre o quadro mais folgado e o mais apertado da janela é,
-    // literalmente, a irregularidade da entrega. É o número do diagnóstico.
-    if (folgaMin !== Infinity) irregularidade = Math.round(folgaMax - folgaMin);
-
-    const erro = folgaMin - BUFFER_MS;
-    if (folgaMin !== Infinity && Math.abs(erro) > 5) {
-      base -= Math.max(-PASSO_MAX_MS, Math.min(PASSO_MAX_MS, erro));
-      for (const item of fila) item.exibirEm = base + item.tsMs;
+    if (fila.length > FILA_MAX) {
+      fila.shift().frame.close();
+      // O mais velho ainda nem venceu: a espera é maior que a fila, e sem
+      // encurtá-la todo quadro seria descartado antes da vez — tela congelada.
+      const sobra = relogio.quando(fila[0].captura) - agora;
+      if (sobra > 0) relogio.adiantar(sobra, agora);
     }
 
-    folgaMin = Infinity;
-    folgaMax = -Infinity;
-    janelaAte = agora + AJUSTE_MS;
+    agendar();
   }
 
   /**
@@ -235,7 +156,7 @@ export function createPlayer(canvas, { onError, onTamanho } = {}) {
     const agora = performance.now();
 
     let escolhido = null;
-    while (fila.length && fila[0].exibirEm <= agora) {
+    while (fila.length && relogio.quando(fila[0].captura) <= agora) {
       escolhido?.frame.close();
       escolhido = fila.shift();
     }
@@ -289,10 +210,8 @@ export function createPlayer(canvas, { onError, onTamanho } = {}) {
     decoder = null;
     needKeyframe = true;
     lastLagMs = 0;
+    // O relógio fica: trocar de resolução passa por aqui, e o som segue tocando.
     esvaziar();
-    base = null;
-    ultimoTs = -Infinity;
-    irregularidade = null;
     if (canvas.width && canvas.height) {
       ctx.fillStyle = '#000';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -307,9 +226,9 @@ export function createPlayer(canvas, { onError, onTamanho } = {}) {
    *
    * Este é o número que separa "a rede não dá conta" de "a rede dá conta, mas
    * entrega em rajada". Perto de zero e travando, o problema é outro; alto, e a
-   * espera de BUFFER_MS é o que está segurando a imagem no lugar.
+   * espera do relógio é o que está segurando a imagem no lugar.
    */
-  const getJitter = () => irregularidade;
+  const getJitter = () => relogio.getJitter();
 
   /** Resolução nativa do vídeo e tamanho de exibição — para diagnóstico. */
   function getSizes() {

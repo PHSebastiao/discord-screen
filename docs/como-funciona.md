@@ -92,15 +92,16 @@ Três coisas que o desenho assume:
   não passa pelo bloqueio que barra vídeo sem ponto de partida. Se passasse,
   quem entra no meio ficaria mudo até o próximo keyframe.
 - **Buraco em áudio é audível.** Um quadro de vídeo perdido não se nota; um
-  intervalo sem amostra é um estalo. Por isso a reprodução mantém um colchão de
-  80 ms — o som toca um pouco atrás do vivo, e essa folga absorve o solavanco
-  da rede. Passando de 320 ms acumulados, corta e volta ao vivo: atraso somado
-  não se recupera sozinho.
-- **Sincronia é aceitável, não exata.** O vídeo é desenhado assim que chega; o
-  som carrega o colchão. A diferença fica em algumas dezenas de milissegundos,
-  abaixo do que se percebe em tela de computador. Casar os dois exigiria
-  atrasar o vídeo até o áudio — mais latência para resolver um problema que não
-  aparece fora de rosto falando.
+  intervalo sem amostra é um estalo. Por isso a reprodução mantém uma folga de
+  80 ms, que absorve o solavanco da rede.
+- **Som e imagem obedecem a um relógio só** (`client/src/relogio.js`). Os
+  timestamps das duas mídias têm origens diferentes; a hora de envio do
+  cabeçalho é o que os leva para a mesma régua. Se um dos dois atrasa, a
+  referência cede para ambos. O som corrige até 60 ms mudando o ritmo em 1%, e
+  acima disso corta para o ponto certo. A latência do aparelho de som entra na
+  conta, até 250 ms. Pela conexão direta quem sincroniza é o navegador; se ele
+  ficar mais de 150 ms fora por uns 10 segundos, a transmissão volta ao relay.
+  A linha **Som × imagem** do diagnóstico (Ctrl+Shift+D) mostra o desvio.
 
 A reprodução agenda cada pedaço num `AudioBufferSourceNode`, sem AudioWorklet.
 O worklet daria precisão por amostra, mas exige um arquivo carregado por URL, e
@@ -119,8 +120,8 @@ O `slot` é o número do transmissor, carimbado na origem: o servidor repassa o
 buffer sem tocar nele, e quem assiste sabe para qual decodificador mandar. Até
 4 transmissores por sala.
 
-O relógio de envio serve só para medir atraso. É exato na mesma máquina; entre
-máquinas diferentes, aproximado.
+O relógio de envio alinha som e imagem e mede o atraso. O atraso é exato na mesma
+máquina; entre máquinas diferentes, aproximado.
 
 Controle vai em JSON: `start`, `config`, `audio-config`, `stop`, `rtc`
 (transmissor → servidor); `state`, `stream-start`, `config`, `audio-config`,
@@ -208,6 +209,7 @@ client/
   src/main.js     interface da sala e conexão
   src/player.js   decodifica os quadros e desenha no canvas
   src/audio.js    decodifica o som e agenda a reprodução
+  src/relogio.js  a hora de cada quadro e de cada pacote de som
 shared/
   broadcaster.js  captura + codificação, usada pela aba e pela atividade
   rtc.js          conexão direta por WebRTC, por cima do relay

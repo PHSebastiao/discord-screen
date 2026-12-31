@@ -12,8 +12,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPlayer } from './player.js';
+import { BUFFER_MS } from './relogio.js';
 
-const BUFFER_MS = 80;
 const KEYFRAME = 1;
 const DELTA = 2;
 
@@ -53,7 +53,8 @@ function pacote(tipoDoQuadro, timestampMs) {
   view.setUint8(0, 0);
   view.setUint8(1, tipoDoQuadro);
   view.setFloat64(2, timestampMs * 1000);
-  view.setFloat64(10, Date.now());
+  // Enviado no instante da captura: aqui só a rede é irregular.
+  view.setFloat64(10, timestampMs);
   return buffer;
 }
 
@@ -175,13 +176,25 @@ describe('ritmo de exibição', () => {
       });
     };
 
-    // Vinte quadros de uma vez, sem deixar o relógio andar: nenhum tem a vez
+    // Quarenta quadros de uma vez, sem deixar o relógio andar: nenhum tem a vez
     // ainda, e a fila tem que se defender sozinha.
-    for (let i = 0; i < 20; i++) p.push(pacote(i === 0 ? KEYFRAME : DELTA, i * 33));
+    for (let i = 0; i < 40; i++) p.push(pacote(i === 0 ? KEYFRAME : DELTA, i * 33));
 
     // VideoFrame segura memória de GPU: descartar sem fechar trava a aba.
     expect(fechados.length).toBeGreaterThan(0);
     expect(fechados[0]).toBe(0);
+  });
+
+  it('não congela quando a espera fica maior que a fila comporta', () => {
+    const p = player();
+    for (let i = 0; i < 60; i++) p.push(pacote(i === 0 ? KEYFRAME : DELTA, i * 33));
+    // Continua ao vivo a partir da rajada: a imagem tem que andar, não esperar.
+    for (let i = 60; i < 70; i++) {
+      avancar(33);
+      p.push(pacote(DELTA, i * 33));
+    }
+
+    expect(desenhados.length).toBeGreaterThan(5);
   });
 
   it('fecha os quadros que ficaram na fila quando a transmissão para', () => {

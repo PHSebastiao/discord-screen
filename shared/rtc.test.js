@@ -15,7 +15,14 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ajustarEnvio, criarPeer, MORTO, PRAZO_CONEXAO_MS, resumoPeer } from './rtc.js';
+import {
+  ajustarEnvio,
+  criarPeer,
+  MORTO,
+  PRAZO_CONEXAO_MS,
+  desvioDoPeer,
+  resumoPeer,
+} from './rtc.js';
 
 const STUN = 'stun:stun.l.google.com:19302';
 
@@ -350,5 +357,32 @@ describe('resumoPeer', () => {
     };
 
     expect(await resumoPeer(pc)).toEqual({ rtt: null, relay: false });
+  });
+});
+
+describe('desvioDoPeer', () => {
+  const comStats = (...stats) => ({
+    getStats: async () => new Map(stats.map((s, i) => [i, { type: 'inbound-rtp', ...s }])),
+  });
+
+  it('é positivo quando o som está atrás da imagem', async () => {
+    const pc = comStats(
+      { kind: 'audio', estimatedPlayoutTimestamp: 1000 },
+      { kind: 'video', estimatedPlayoutTimestamp: 1200 },
+    );
+    expect(await desvioDoPeer(pc)).toBe(200);
+  });
+
+  it('não inventa medida quando falta uma das faixas ou o getStats falha', async () => {
+    expect(
+      await desvioDoPeer(comStats({ kind: 'video', estimatedPlayoutTimestamp: 1200 })),
+    ).toBeNull();
+    expect(
+      await desvioDoPeer({
+        getStats: async () => {
+          throw new Error('fechado');
+        },
+      }),
+    ).toBeNull();
   });
 });
