@@ -127,6 +127,14 @@ sudo netfilter-persistent save
 docker compose --env-file .env -f infra/docker-compose.yml up -d --build
 ```
 
+Se outro LiveKit já roda na mesma máquina, essas portas estão ocupadas. Escolha
+outras no `.env`, e abra essas no lugar:
+
+```
+LIVEKIT_PORTA_TCP=7883
+LIVEKIT_PORTA_UDP=7884
+```
+
 Rode da raiz do repositório, que é onde está o `.env`. Para conferir, assista a uma
 transmissão: o painel de estatísticas diz **WebRTC (servidor)**. Se disser relay ou
 direto, quase sempre é a UDP 7882 fechada na Security List.

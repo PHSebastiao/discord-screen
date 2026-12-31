@@ -54,15 +54,16 @@ services:
       LIVEKIT_CONFIG: |
         port: 7880
         rtc:
-          tcp_port: 7881
-          udp_port: 7882
+          tcp_port: ${LIVEKIT_PORTA_TCP:-7881}
+          udp_port: ${LIVEKIT_PORTA_UDP:-7882}
           use_external_ip: true
         room:
           empty_timeout: 60
           departure_timeout: 20
     ports:
-      - '7881:7881'
-      - '7882:7882/udp'
+      # O mesmo número dos dois lados: é o de dentro que ele anuncia ao navegador.
+      - '${LIVEKIT_PORTA_TCP:-7881}:${LIVEKIT_PORTA_TCP:-7881}'
+      - '${LIVEKIT_PORTA_UDP:-7882}:${LIVEKIT_PORTA_UDP:-7882}/udp'
 
 volumes:
   caddy_data:
