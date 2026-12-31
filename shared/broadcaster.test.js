@@ -582,6 +582,25 @@ describe('start', () => {
     expect(encoder.configuracoes[0]).toMatchObject({ width: 1920, height: 1080 });
   });
 
+  it('pede a tela já em 1080p, para a conexão direta não subir um 4K inteiro', async () => {
+    await noAr();
+
+    expect(capturas[0].video).toMatchObject({ width: { max: 1920 }, height: { max: 1080 } });
+    // `min` aqui faria o getDisplayMedia lançar.
+    expect(capturas[0].video.frameRate).not.toHaveProperty('min');
+  });
+
+  it('mantém o teto de tamanho ao trocar a qualidade', async () => {
+    const { b, stream } = await noAr();
+    const pedir = vi.spyOn(stream.getVideoTracks()[0], 'applyConstraints');
+    b.setQuality({ fps: 60 });
+
+    expect(pedir.mock.calls[0][0]).toMatchObject({
+      height: { max: 1080 },
+      frameRate: { max: 60, min: 15 },
+    });
+  });
+
   it('avisa o servidor que a transmissão começou', async () => {
     const { ws } = await noAr();
 
@@ -1458,7 +1477,9 @@ describe('setQuality', () => {
     b.setQuality({ bitrate: 5_000_000, fps: 60 });
 
     expect(encoder.configuracoes.at(-1)).toMatchObject({ bitrate: 5_000_000, framerate: 60 });
-    expect(stream.getVideoTracks()[0].constraints).toEqual({ frameRate: { ideal: 60, max: 60 } });
+    expect(stream.getVideoTracks()[0].constraints).toMatchObject({
+      frameRate: { ideal: 60, max: 60 },
+    });
     expect(b.getSettings()).toEqual({ bitrate: 5_000_000, fps: 60 });
   });
 

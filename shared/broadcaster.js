@@ -205,6 +205,33 @@ export function soTemSomDeAba() {
 }
 
 /**
+ * Tela parada: quantas vezes por segundo a imagem se repete, no mínimo.
+ *
+ * Sem isto o Chrome repete uma por segundo, e quem começa a assistir uma tela
+ * parada espera por ela: o ponto de partida só sai no próximo quadro.
+ */
+const FPS_MINIMO = 15;
+
+/**
+ * Tamanho e taxa pedidos à captura da tela.
+ *
+ * O teto de 1080p tem de valer aqui, e não só no `fitWithin`: aquele só reduz o
+ * que vai pelo relay. Na conexão direta um monitor 4K subia inteiro, com o mesmo
+ * bitrate, e chegava a 14 quadros por segundo em vez de 30.
+ *
+ * O mínimo só entra depois da escolha: o `getDisplayMedia` recusa `min`.
+ */
+const videoDaTela = (fps, { minimo = false } = {}) => ({
+  width: { max: MAX_W },
+  height: { max: MAX_H },
+  frameRate: {
+    ideal: fps,
+    max: fps,
+    ...(minimo ? { min: Math.min(FPS_MINIMO, fps) } : {}),
+  },
+});
+
+/**
  * Opções da captura de tela.
  *
  * Exportada porque a prévia da página de captura precisa pedir exatamente o
@@ -218,7 +245,7 @@ export function soTemSomDeAba() {
  */
 export function opcoesTela({ fps = 30, comSom = false, video } = {}) {
   const opts = {
-    video: video ?? { frameRate: { ideal: fps, max: fps } },
+    video: video ?? videoDaTela(fps),
     audio: comSom ? restricoesDeSom() : false,
   };
   if (comSom) {
@@ -359,6 +386,7 @@ export function createBroadcaster({
 
     const track = stream.getVideoTracks()[0];
     marcarConteudo(track);
+    ajustarCaptura(track);
     track.addEventListener('ended', () =>
       stop(
         fonte === 'camera'
@@ -434,6 +462,23 @@ export function createBroadcaster({
    */
   function marcarConteudo(track) {
     track.contentHint = 'motion';
+  }
+
+  /** Pede à própria captura a taxa atual, sem gastar CPU com quadro que sobraria. */
+  function ajustarCaptura(track) {
+    // As restrições novas substituem as antigas: sem repetir o tamanho, o teto
+    // da tela sumiria na primeira troca de qualidade.
+    const pedido =
+      fonte === 'camera'
+        ? { frameRate: { ideal: fps, max: fps } }
+        : videoDaTela(fps, { minimo: true });
+    return track?.applyConstraints?.(pedido).catch(() => {});
+  }
+
+  /** Quanto a conexão direta ainda precisa reduzir, se a captura ignorou o teto. */
+  function reducao() {
+    const { width = 0, height = 0 } = stream?.getVideoTracks()[0]?.getSettings() ?? {};
+    return Math.max(1, width / MAX_W, height / MAX_H);
   }
 
   /** Baixa o bitrate do relay quando a subida enfileira, e o devolve depois. */
@@ -1281,7 +1326,7 @@ export function createBroadcaster({
 
       // Depois do setLocalDescription: antes dele os encodings ainda não
       // existem, e o ajuste se perderia sem erro nenhum.
-      await ajustarEnvio(pc, { bitrate, fonte, fps });
+      await ajustarEnvio(pc, { bitrate, fonte, fps, escala: reducao() });
     } catch (err) {
       console.warn('[rtc] oferta falhou:', err.message);
       fecharPeer(peerId);
@@ -1358,6 +1403,7 @@ export function createBroadcaster({
     stream = fresh;
     const track = fresh.getVideoTracks()[0];
     marcarConteudo(track);
+    ajustarCaptura(track);
     track.addEventListener('ended', () => stop('Você parou o compartilhamento pelo navegador.'));
 
     // Encerra o loop anterior antes de abrir outro, senão os dois disputam o
@@ -1386,6 +1432,10 @@ export function createBroadcaster({
     // A tela nova traz a própria faixa de som; a antiga morreu com o stream.
     await assumirSom(prepararSom(track, fresh));
     await trocarNosPeers(track);
+    // A tela nova pode ter outro tamanho.
+    for (const pc of peers.values()) {
+      await ajustarEnvio(pc, { bitrate, fonte, fps, escala: reducao() });
+    }
 
     return fresh;
   }
@@ -1411,17 +1461,14 @@ export function createBroadcaster({
     encoder.configure(config);
     wantKeyframe = true;
 
-    // Pedir a taxa nova à própria captura evita gastar CPU codificando quadros
-    // que seriam descartados adiante.
-    stream
-      ?.getVideoTracks()[0]
-      ?.applyConstraints({ frameRate: { ideal: fps, max: fps } })
-      .catch(() => {});
+    ajustarCaptura(stream?.getVideoTracks()[0]);
 
     // O mesmo teto vale para as conexões diretas: sem ele o WebRTC parte de um
     // chute conservador e leva dezenas de segundos subindo até a qualidade
     // pedida — que é justamente o que a pessoa acabou de escolher.
-    for (const pc of peers.values()) ajustarEnvio(pc, { bitrate, fonte, fps });
+    for (const pc of peers.values()) {
+      ajustarEnvio(pc, { bitrate, fonte, fps, escala: reducao() });
+    }
   }
 
   const getSettings = () => ({ bitrate, fps });

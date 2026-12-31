@@ -186,7 +186,7 @@ export function comPartida(sdp, bitrate) {
  * O teto de bitrate é o mesmo que a pessoa escolheu para o relay: sem ele o
  * WebRTC parte de um chute conservador e leva dezenas de segundos subindo.
  */
-export async function ajustarEnvio(pc, { bitrate, fonte = 'tela', fps } = {}) {
+export async function ajustarEnvio(pc, { bitrate, fonte = 'tela', fps, escala } = {}) {
   for (const sender of pc.getSenders()) {
     if (!sender.track) continue;
     const params = sender.getParameters();
@@ -199,6 +199,7 @@ export async function ajustarEnvio(pc, { bitrate, fonte = 'tela', fps } = {}) {
       for (const enc of params.encodings) {
         if (bitrate) enc.maxBitrate = bitrate;
         if (fps) enc.maxFramerate = fps;
+        if (escala) enc.scaleResolutionDownBy = escala;
       }
     }
 
